@@ -16,7 +16,7 @@ You write custom training logic in ordinary Python, on a notebook or your local 
 - `optim_step` applies the optimizer update
 - `sample` generates model responses from the current policy
 
-The loss function is an argument to each training call: `cross_entropy` for supervised fine-tuning; `ppo`, `importance_sampling`, or `cispo` for RL. One session and one API drive either kind of training, and anything else you can express as a loop over them.
+The loss function is an argument to each training call: `cross_entropy` for supervised fine-tuning; `ppo`, `importance_sampling`, or `cispo` for RL; `dpo_sigmoid` for DPO on preference pairs. One session and one API drive either kind of training, and anything else you can express as a loop over them.
 
 ## Quickstart
 
@@ -89,6 +89,7 @@ The recipes here are complete training loops built on those calls, covering batc
 | [`gsm8k_rl`](training_sessions_cookbook/recipes/gsm8k_rl/) | RL on grade-school math (GSM8K) | reward 0.71 → 0.90 in 40 steps |
 | [`code_rl`](training_sessions_cookbook/recipes/code_rl/) | RL on competitive programming, graded by sandboxed execution | reward 0.46 → 0.60 in 50 steps |
 | [`preference_kto`](training_sessions_cookbook/recipes/preference_kto/) | Preference alignment from binary desirable/undesirable feedback (KTO) | kto-mix-14k eval accuracy 0.47 → 0.69 in 300 steps |
+| [`preference_dpo`](training_sessions_cookbook/recipes/preference_dpo/) | Preference alignment from chosen/rejected pairs (DPO, loss computed by the service) | to be filled from the reference run |
 
 Each recipe README has the exact commands, hyperparameters, and expected metrics. Shell launchers for all of them live in [`examples/`](examples/).
 
@@ -118,7 +119,7 @@ python -m training_sessions_cookbook.recipes.chat_sft.train ... \
 Publishing is best-effort: if MLflow is unreachable or not installed, training carries on and the local files are still written. On exit the MLflow run is closed `FINISHED` or `FAILED` to match the outcome.
 
 ## Writing your own recipe
-A new objective (DPO, reward modeling etc) is a new loop over the same client calls, reusing the session setup, datum shape, checkpoint manager, and run logging in [`service/`](training_sessions_cookbook/service/). The [recipes README](training_sessions_cookbook/recipes/README.md) describes the layout and what a recipe folder needs; `recipes/gsm8k_rl/train.py` shows how thin an entry point is. Run logging (and the MLflow publishing above) is three lines:
+A new objective (reward modeling, a new preference loss etc) is a new loop over the same client calls, reusing the session setup, datum shape, checkpoint manager, and run logging in [`service/`](training_sessions_cookbook/service/). The [recipes README](training_sessions_cookbook/recipes/README.md) describes the layout and what a recipe folder needs; `recipes/gsm8k_rl/train.py` shows how thin an entry point is. Run logging (and the MLflow publishing above) is three lines:
 
 ```python
 from training_sessions_cookbook.service.runlog import RunLog
@@ -131,9 +132,10 @@ with RunLog.open(run_name, config=vars(args), output_dir=args.log_path) as runlo
 ## Repository layout
 ```
 training_sessions_cookbook/
-├── recipes/      # runnable entry points: chat_sft, gsm8k_rl, code_rl, preference_kto
+├── recipes/      # runnable entry points: chat_sft, gsm8k_rl, code_rl, preference_kto, preference_dpo
 ├── sft/          # supervised fine-tuning library loop
 ├── rl/           # RL library loop: rollouts, advantages, envs, backends
+├── preference/   # preference library loops: KTO and DPO
 └── service/      # shared plumbing: session, checkpoints, run logging
 examples/         # shell launchers for every recipe
 tools/            # env setup, dataset download, plotting
