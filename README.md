@@ -103,6 +103,29 @@ Every run writes a run folder containing:
 Checkpoints are automatically registered in the SageMaker Model Registry as model packages, visible in the console like any other. SFT runs resume from an interruption with `--resume --log_path <run_folder>`; see the [chat_sft README](training_sessions_cookbook/recipes/chat_sft/README.md) for
 the checkpoint cadence options.
 
+## Estimate the cost before you train (RL recipes)
+Add `--pilot_samples N` to any `gsm8k_rl` or `code_rl` command to get a cost estimate instead of a training run. The recipe runs its own rollouts on `N` samples at step 0, with the same sampler, prompt template, and `--max_tokens` the real run uses, prints the projected cost for `--max_steps`, and exits before any training step. Nothing is trained and no checkpoint is saved.
+
+```bash
+python -m training_sessions_cookbook.recipes.gsm8k_rl.train <your usual arguments> --pilot_samples 128
+```
+
+```text
+pilot: 128 rollouts (128 model calls), 11,124 prompt and 122,767 response tokens, 1 at the 8192-token cap, 211s, no training step
+Estimated $9.71-$14.57 at list price. Max $78.78 at max_tokens=8192.
+This estimate uses response lengths from before training. Responses get longer or shorter as the model learns, so estimate again after about 5 training steps for a number to plan with.
+```
+
+- **Max** is the most the run can bill if every response reaches `--max_tokens`. Lower `--max_tokens` to lower it.
+- **Estimated** is the range to plan on before training. The pilot reads the model before training changes it, so estimate again after about 5 training steps of the real run. Your bill can be higher or lower than the estimate, mostly because response lengths change as the model trains; an estimate is not a guarantee (see the SDK guide: [`sagemaker.train.budget`](https://github.com/aws/sagemaker-python-sdk/tree/master/sagemaker-train/src/sagemaker/train/budget)).
+- Use at least 128 samples. Answer length varies between small draws on some models: a 32-sample pilot put one model's estimate 36% below its bill, and 128 samples brought it within 5%.
+- The pilot bills only the tokens it samples. On the models we tested, 128 samples cost under $0.50.
+- Pricing needs a `sagemaker-train` release that includes `sagemaker.train.budget`. With an older release the recipe prints the token counts only.
+
+To train, run the same command without `--pilot_samples`.
+
+Add `--max_budget_usd B` to stop the run at a budget. With `--pilot_samples` the estimate also prints `Fits the $B budget.` or `Exceeds the $B budget.`. During training the recipe checks the session's billed usage after every step and once a minute in the background: it warns at 80% of the budget, and at 100% it saves a checkpoint, stops the session, logs the checkpoint's model package to resume from, and exits with code 0. The step in progress when the budget is reached still finishes and is billed, so set the budget a step's cost below the most you want to spend.
+
 ## Deploy to SageMaker Inference
 Saved checkpoints can be deployed to [SageMaker real-time endpoints](https://docs.aws.amazon.com/sagemaker/latest/dg/realtime-endpoints-deploy-models.html). Since every checkpoint is a LoRA adapter over a shared base model, the natural fit is [adapter inference components](https://docs.aws.amazon.com/sagemaker/latest/dg/realtime-endpoints-adapt.html): host the base model once as an inference component and attach each fine-tune as an adapter component on the same endpoint. [`notebooks/deploy_to_sagemaker_inference.ipynb`](notebooks/deploy_to_sagemaker_inference.ipynb) demonstrates the full flow.
 
