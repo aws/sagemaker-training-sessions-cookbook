@@ -1,7 +1,7 @@
 # Standalone RL cookbook runtime requirements (SageMaker Training
 # Sessions service backend).
 
-sagemaker-train>=1.25.0
+sagemaker-train>=1.32.0
 boto3
 
 # Direct deps of this cookbook.

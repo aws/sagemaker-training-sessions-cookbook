@@ -25,7 +25,7 @@ The loss function is an argument to each training call: `cross_entropy` for supe
 
    ```bash
    python3 -m venv .venv && source .venv/bin/activate
-   pip install 'sagemaker-train>=1.25.0'
+   pip install 'sagemaker-train>=1.32.0'
    pip install -e .
    ```
 
@@ -118,9 +118,9 @@ This estimate uses response lengths from before training. Responses get longer o
 
 - **Max** is the most the run can bill if every response reaches `--max_tokens`. Lower `--max_tokens` to lower it.
 - **Estimated** is the range to plan on before training. The pilot reads the model before training changes it, so estimate again after about 5 training steps of the real run. Your bill can be higher or lower than the estimate, mostly because response lengths change as the model trains; an estimate is not a guarantee (see the SDK guide: [`sagemaker.train.budget`](https://github.com/aws/sagemaker-python-sdk/tree/master/sagemaker-train/src/sagemaker/train/budget)).
-- Use at least 128 samples. Answer length varies between small draws on some models: a 32-sample pilot put one model's estimate 36% below its bill, and 128 samples brought it within 5%.
+- Use at least 128 samples. Answer length varies between small draws on some models, so a smaller pilot can give an unstable range.
 - The pilot bills only the tokens it samples. On the models we tested, 128 samples cost under $0.50.
-- Pricing needs a `sagemaker-train` release that includes `sagemaker.train.budget`. With an older release the recipe prints the token counts only.
+- Pricing needs `sagemaker-train` 1.32.0 or later. With an older release the recipe prints the token counts only.
 
 To train, run the same command without `--pilot_samples`.
 

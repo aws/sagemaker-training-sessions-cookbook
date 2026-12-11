@@ -6,7 +6,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 
 dependencies = [
-    "sagemaker-train>=1.25.0",
+    "sagemaker-train>=1.32.0",
     "rich",
     "boto3",
     "numpy==2.5.0",
