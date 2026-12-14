@@ -30,7 +30,7 @@ from .backends import TrainingBackend  # noqa: F401  # type hints
 from .advantages import compute_grouped_advantages, compute_monte_carlo_advantages
 from .config import cfg
 from .dataset import _build_val_dataset, make_epoch_iter, next_batch
-from .metrics import MetricsLogger, MetricsTablePrinter, capture_rollouts
+from .metrics import MetricsLogger, MetricsTablePrinter, capture_rollouts, compute_token_turn_stats
 from .rollouts import (
     WrappedGroup,
     collect_batch_async,
@@ -42,6 +42,68 @@ from .runstate import run_artifacts
 from .staleness import _AsyncLoopState, _PROMPT_SENTINEL, _StalenessBatcher, _WORKER_DONE
 from .validation import ValidationRunner
 from training_sessions_cookbook.service.session_watchdog import SessionDeadError
+
+try:
+    from sagemaker.train.budget import BudgetExceededError, BudgetGuard
+except ImportError:  # an older sagemaker-train: --max_budget_usd is refused in budget_guard
+    BudgetGuard = None
+
+    class BudgetExceededError(Exception):
+        def __init__(self, stop_reason, last_saved_state_path=None, spent_usd=0.0, usage=None):
+            super().__init__(stop_reason)
+            self.stop_reason, self.last_saved_state_path = stop_reason, last_saved_state_path
+            self.spent_usd, self.usage = spent_usd, usage
+
+
+def budget_guard(args, backend):
+    """The SDK's BudgetGuard for ``--max_budget_usd``; None without a budget or for a pilot, which trains nothing."""
+    budget = cfg(args, "max_budget_usd")
+    if not budget or cfg(args, "pilot_samples"):
+        return None
+    if BudgetGuard is None:
+        raise RuntimeError(
+            "This sagemaker-train release has no budget module, so --max_budget_usd cannot stop the run. "
+            "Upgrade sagemaker-train or run without --max_budget_usd."
+        )
+    return BudgetGuard(
+        backend.service_client, backend.training_client, max_budget_usd=budget,
+        base_model=args.base_model_arn, region=cfg(args, "region"))
+
+
+def budget_stop_message(e) -> str:
+    saved = e.last_saved_state_path
+    tail = (f"Resume from the saved checkpoint {saved}." if saved
+            else "No checkpoint could be saved before the stop.")
+    return f"The run stopped at its budget: {e.stop_reason}. {tail}"
+
+
+def pilot_estimate(args, backend, episodes: list, started: float) -> str:
+    """Project the run's cost from the step-0 rollouts (``--pilot_samples``).
+
+    Uses ``sagemaker.train.budget`` when the installed SDK has it: the rollouts' own prompt and response tokens
+    become a pilot, projected to ``--max_steps`` at list price. Without it, reports the token counts so the caller
+    can price them.
+    """
+    flat = [t for ep in episodes if ep for t in ep]
+    rollouts = sum(1 for ep in episodes if ep)
+    prompt_tokens = sum(len(t.obs_tokens) for t in flat)
+    response_tokens = sum(len(t.act_tokens) for t in flat)
+    capped = sum(1 for t in flat if len(t.act_tokens) >= args.max_tokens)
+    head = (f"pilot: {rollouts} rollouts ({len(flat)} model calls), {prompt_tokens:,} prompt and "
+            f"{response_tokens:,} response tokens, {capped} at the {args.max_tokens}-token cap, "
+            f"{time.time() - started:.0f}s, no training step")
+    try:
+        from sagemaker.train import budget as sb
+    except ImportError:
+        return head + "\n(this sagemaker-train has no budget module; upgrade it to price the pilot)"
+    tc = backend.training_client
+    pilot = sb.PilotRun.from_tokens(
+        session_name=getattr(tc, "training_session_name", "") or "", base_model=args.base_model_arn,
+        region=cfg(args, "region"), prompt_tokens=prompt_tokens, response_tokens=response_tokens, rollouts=rollouts,
+        sample_calls=len(flat), max_tokens=args.max_tokens, capped=capped, elapsed_s=time.time() - started)
+    config = sb.RunConfig.from_args(args, dataset=[])
+    est = sb.estimate_cost(config, pilot=pilot, max_budget_usd=cfg(args, "max_budget_usd"))
+    return head + "\n" + est.summary() + "\n" + est.detail.summary()
 
 
 def compute_learning_rate(step: int, base_lr: float, warmup_steps: int) -> float:
@@ -138,6 +200,7 @@ async def run_training(
     template_fn,
     validation_runner=None,
     checkpoint_manager=None,
+    budget_guard=None,
 ) -> int:
     """Drive the per-step RL training loop against the backend.
 
@@ -242,6 +305,7 @@ async def run_training(
 
     trained_steps = 0
     last_trained_step = 0
+    pilot_samples = int(cfg(args, "pilot_samples") or 0)
     for step in range(args.max_steps):
         # 1. Sampler refresh: snapshot weights and rebind the sampler.
         if step % args.refresh_every == 0:
@@ -251,7 +315,11 @@ async def run_training(
 
         # 2. Pull next batch of prompts. Empty -> dataset exhausted.
         step_start = time.time()
-        prompts = next_batch(dataset, args.batch_size, epoch_iter)
+        batch_size = args.batch_size
+        if pilot_samples:
+            # Pilot: just enough prompts for the requested samples, same group size as the real run.
+            batch_size = max(1, -(-pilot_samples // args.responses_per_prompt))
+        prompts = next_batch(dataset, batch_size, epoch_iter)
         if not prompts:
             break
 
@@ -259,7 +327,7 @@ async def run_training(
         # --fb_stream_chunks: overlap fb with sampling (grouped mode + a
         # backend with the streaming protocol only; anything else falls back).
         fb_streamer = None
-        _stream_n = int(cfg(args, "fb_stream_chunks") or 0)
+        _stream_n = 0 if pilot_samples else int(cfg(args, "fb_stream_chunks") or 0)
         if _stream_n > 0 and args.advantage_mode == "grouped":
             if hasattr(backend, "submit_forward_backward") and hasattr(backend, "finish_train_step"):
                 fb_streamer = _FbStreamer(backend, args, len(prompts), _stream_n)
@@ -325,6 +393,15 @@ async def run_training(
         sample_end = time.time()
         sample_seconds = sample_end - step_start
 
+        if pilot_samples:
+            # Pilot: the rollouts above are the pilot. Project the run from them and stop before any training op.
+            report = pilot_estimate(args, backend, episodes, step_start)
+            print(report, flush=True)
+            with open(metrics_path, "a") as f:
+                f.write(json.dumps({"step": step, "phase": "pilot", "report": report,
+                                    **{f"rollout/{k}": v for k, v in compute_token_turn_stats(episodes, transitions).items()}}) + "\n")
+            return None
+
         # 4. Train on ALL transitions collected this step. This mirrors the SageMaker reference (gsm8k_rl_training.py): `--batch_size` only sets the number of prompts pulled per step, and every `batch_size x responses_per_prompt` episode's transitions are fed to forward_backward: there is NO subsampling/capping of the training set. Prompt-level `--drop_last` is already honored by `next_batch` via the epoch iterator, so no transition-level drop is needed here. `all_transitions` is the full set, used for both training and metrics.
         all_transitions = transitions
 
@@ -372,6 +449,8 @@ async def run_training(
                 beta2=adam_beta2,
                 eps=adam_epsilon,
             )
+        if budget_guard is not None:
+            await asyncio.to_thread(budget_guard.check)
         train_end = time.time()
         train_seconds = train_end - train_start
         step_total_seconds = train_end - step_start
@@ -448,6 +527,7 @@ async def run_training_async(
     template_fn,
     validation_runner=None,
     checkpoint_manager=None,
+    budget_guard=None,
 ) -> int:
     """Off-by-K (overlapped, bounded-staleness) RL training loop.
 
@@ -764,6 +844,8 @@ async def run_training_async(
                 beta2=adam_beta2,
                 eps=adam_epsilon,
             )
+            if budget_guard is not None:
+                await asyncio.to_thread(budget_guard.check)
             train_end = time.time()
             train_seconds = train_end - train_start
             step_total_seconds = train_end - batch_wait_start

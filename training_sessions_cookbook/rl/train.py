@@ -28,7 +28,7 @@ from .prompts import (
     apply_hf,
 )
 from .runstate import attach_run_artifacts, set_shared_dataset, shared_dataset
-from .loops import run_training, run_training_async
+from .loops import BudgetExceededError, budget_guard, budget_stop_message, run_training, run_training_async
 
 # --- Public API / compatibility re-exports ---------------------------------
 #
@@ -185,6 +185,18 @@ def build_parser(
                           "requires at least 512; smaller values fail "
                           "request validation on every sample.")
     trn.add_argument("--max_steps", type=int, default=100)
+    trn.add_argument(
+        "--pilot_samples", type=int, default=default_knob("pilot_samples"),
+        help="Estimate the run's cost instead of training it: roll out this many "
+             "samples at step 0 with the real sampler, prompt template and "
+             "max_tokens, print the projected cost for --max_steps, and exit "
+             "before any forward_backward or optim_step. Nothing is trained and "
+             "no checkpoint is saved; the session is stopped afterwards. "
+             "0 (default) trains normally.")
+    trn.add_argument(
+        "--max_budget_usd", type=float, default=default_knob("max_budget_usd"),
+        help="Stop the run when its spend at list price reaches this many USD. The step in "
+             "progress when the budget is reached still finishes and is billed.")
     trn.add_argument("--save_every", type=int, default=None,
                      help="Save a full checkpoint (state + sampler weights) "
                           "every N steps, recorded in checkpoints.jsonl. "
@@ -675,19 +687,35 @@ async def run_async(args, *, env_factory=None, validation_runner=None) -> None:
         else run_training
     )
     _mlflow_status = "FAILED"
+    guard = budget_guard(args, backend)
     try:
-        last_step = await _loop_fn(
-            args,
-            backend,
-            dataset,
-            tokenizer=tokenizer,
-            env_factory=env_factory,
-            template_fn=template_fn,
-            validation_runner=validation_runner,
-            checkpoint_manager=checkpoint_manager,
-        )
+        try:
+            last_step = await _loop_fn(
+                args,
+                backend,
+                dataset,
+                tokenizer=tokenizer,
+                env_factory=env_factory,
+                template_fn=template_fn,
+                validation_runner=validation_runner,
+                checkpoint_manager=checkpoint_manager,
+                budget_guard=guard,
+            )
+        except BudgetExceededError as e:
+            # The guard saved a checkpoint and stopped the session; the finally block closes the rest.
+            msg = budget_stop_message(e)
+            logging.getLogger(__name__).warning(msg)
+            print(msg, flush=True)
+            _mlflow_status = "FINISHED"
+            return
         if last_step is None:  # a custom loop that returns nothing
             last_step = max(args.max_steps - 1, 0)
+
+        if int(cfg(args, "pilot_samples") or 0):
+            # Pilot: nothing was trained, so there is no checkpoint to save. The finally block stops the
+            # session; the record is kept so BillableTokenUsage stays readable for the estimate's cross-check.
+            _mlflow_status = "FINISHED"
+            return
 
         # --- Final save --------------------------------------------------
         # The canonical post-training checkpoint, recorded in
@@ -734,6 +762,8 @@ async def run_async(args, *, env_factory=None, validation_runner=None) -> None:
         # session stop and the artifact upload both run to completion (a second
         # SIGINT still aborts the process; that trade-off is deliberate: one
         # Ctrl-C means "stop cleanly", two means "I accept the leak").
+        if guard is not None:
+            guard.stop()
         backend.close()
         # Uploads run-folder artifacts (metrics/config/validation/trajectories
         # jsonl) and closes the MLflow run with the right status.
