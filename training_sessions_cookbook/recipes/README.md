@@ -6,6 +6,7 @@ same way: `python -m training_sessions_cookbook.recipes.<name>.train`.
 | Recipe | Task | Library loop |
 |---|---|---|
 | [`chat_sft/`](chat_sft/) | Supervised fine-tuning on chat datasets | `sft/` |
+| [`recover_if/`](recover_if/) | Recover instruction following after domain SFT: OPD from the pre-fine-tune base on IF prompts, IFEval-scored | `sft/`, then `distill/` over `rl/` |
 | [`gsm8k_rl/`](gsm8k_rl/) | RL on grade-school math (GSM8K) | `rl/` |
 | [`code_rl/`](code_rl/) | RL on competitive programming, sandbox-graded | `rl/` |
 | [`preference_kto/`](preference_kto/) | KTO preference alignment from binary labels | `preference/` |
@@ -50,6 +51,12 @@ envs.register_env(
     add_cli_args=lambda p: p.add_argument("--my_knob", type=int, default=7),
 )
 ```
+
+Held-out validation needs no `ValidationRunner` changes either: pass
+`val_dataset_builder=(args) -> rows` and `val_score=(row, response_text, args)
+-> float` to `register_env` (see `rl/envs/__init__.py`; `ifeval` is an
+example). Prompts are built by the env itself, and `--val_samples_per_prompt N`
+reports avg@N as `val/accuracy` plus `val/pass_at_k`.
 
 **Run programmatically** (a notebook, a sweep script) by constructing args and
 calling the loop directly, with no CLI involved:

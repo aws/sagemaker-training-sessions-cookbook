@@ -44,74 +44,56 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
+import threading
 import time
+from concurrent.futures import Future
 from typing import Any, Optional
 
 from sagemaker.train.training_session import AdamParams, LossFunction, SamplingParams
 
 from training_sessions_cookbook.service import make_datum, open_session
 
-from .base import build_loss_fn_config, resolve_sampling_extras
+# The timeout helpers live in base.py, so any backend can share them;
+# re-exported here because callers and tests import them from this module.
+from .base import (  # noqa: F401
+    _UNSET,
+    _resolve_class_timeout,
+    _resolve_op_timeout,
+    build_loss_fn_config,
+    resolve_sampling_extras,
+    rl_datum_fields,
+    rl_datum_fields_merged,
+)
 from training_sessions_cookbook.service.session_watchdog import SessionWatchdog, result_with_liveness
 from ..config import cfg
 
 logger = logging.getLogger(__name__)
 
-def _resolve_op_timeout(env_var: str = "OP_TIMEOUT_SECONDS") -> float | None:
-    """Read the per-operation wait ceiling from the environment.
 
-    ``None`` (the default) means wait for the service. That is deliberate: the
-    service already bounds the work, and a client ceiling below the service's own
-    envelope turns *slow* into *dead* without reclaiming anything.
+def _in_daemon_thread(fn, *fn_args, name: str, **fn_kwargs) -> "Future":
+    """Run a BLOCKING SDK call off-thread, returning a pollable future.
 
-    * A training operation is bounded per attempt by the session manager
-      (10 minutes for ``forward_backward``, 5 for ``optim_step`` and
-      ``save_weights``) and retried a few times, so a genuinely stuck operation
-      comes back ``Failed`` on its own. Giving up sooner is strictly worse:
-      operations execute in sequence order, so the only thing a client-side
-      expiry can do is end the session, and the abandoned operation keeps
-      running on the engine regardless.
-    * A sample request has no per-request service ceiling; the session's own
-      lifetime is the outer bound. Waiting therefore trades a fast local signal
-      for not discarding a rollout that is merely queued behind other tenants.
+    Lets :func:`result_with_liveness` guard an SDK call the service exposes
+    only synchronously: the returned ``concurrent.futures.Future`` supports
+    ``result(timeout=...)`` and raises a timeout-shaped error, which is all the
+    watchdog needs to interleave DescribeTrainingSession polls.
 
-    Set ``OP_TIMEOUT_SECONDS`` to a positive number of seconds to restore a
-    ceiling (useful when a run should fail rather than sit in a queue); ``0``,
-    an empty value, or ``none`` keep the wait unbounded.
+    Deliberately a daemon thread rather than a ``ThreadPoolExecutor``: pool
+    workers are non-daemon and joined at interpreter exit, so a call wedged
+    against a dead session would stop the process from exiting *after* the
+    watchdog already gave up and stopped the session. A daemon thread is left
+    behind instead.
     """
-    raw = os.environ.get(env_var, "").strip()
-    if not raw or raw.lower() == "none":
-        return None
-    value = float(raw)
-    return value if value > 0 else None
+    future: "Future" = Future()
 
+    def _target() -> None:
+        try:
+            future.set_result(fn(*fn_args, **fn_kwargs))
+        except BaseException as exc:  # noqa: BLE001 - surfaced via the future
+            future.set_exception(exc)
 
-def _resolve_class_timeout(env_var: str) -> float | None:
-    """Per-class ceiling: the class-specific env var wins, else the shared one.
-
-    Training operations and sample requests have different waiting economics
-    (see :func:`_resolve_op_timeout`): training ops are bounded per attempt by
-    the session manager so a client ceiling mostly turns *slow* into *dead*,
-    while sample requests can legitimately queue behind other tenants for a
-    long time. ``TRAIN_OP_TIMEOUT_SECONDS`` / ``SAMPLE_OP_TIMEOUT_SECONDS``
-    override per class; ``OP_TIMEOUT_SECONDS`` is the shared fallback for both.
-
-    Called at BACKEND CONSTRUCTION, not at import: resolving env at import
-    froze the values for the process lifetime (an env change after import
-    silently did nothing) and forced tests to reload the module to exercise
-    different settings.
-    """
-    if os.environ.get(env_var, "").strip():
-        return _resolve_op_timeout(env_var)
-    return _resolve_op_timeout("OP_TIMEOUT_SECONDS")
-
-
-#: Sentinel distinguishing "not passed" from an explicit ``None``. ``None`` is
-#: a meaningful timeout value (unbounded), so it cannot double as "use the env
-#: default": a caller must be able to request unbounded waits even when
-#: ``OP_TIMEOUT_SECONDS`` is set in the environment.
-_UNSET: object = object()
+    threading.Thread(target=_target, name=name, daemon=True).start()
+    return future
 
 
 class _ServiceTrainStepResult:
@@ -210,15 +192,9 @@ class ServiceBackend:
             lora_alpha=args.lora_alpha,
             region=region,
             user_metadata={"run_name": str(args.run_name)},
+            init_weights_arn=cfg(args, "init_from_checkpoint"),
         )
 
-        # Save initial sampler weights so the session binds a sample path,
-        # then create the single SamplingClient reused for the whole run.
-        # Subsequent saves update the bound path and the same client reflects
-        # the new policy on its next request. If any of this fails, stop the
-        # session before re-raising: it was opened above, and no backend
-        # object exists yet for the caller's teardown to close, so without
-        # this the session would keep running unattended.
         # Resolve the train-class ceiling once, before the setup call, so the
         # initial save honours the same value (injected or env) the instance
         # will use for every later training operation.
@@ -227,23 +203,77 @@ class ServiceBackend:
             if train_op_timeout is _UNSET
             else train_op_timeout
         )
+        # The two paths need DIFFERENT setup calls, and must not both run.
+        # `save_weights_and_get_sampling_client` performs its OWN
+        # save_weights_for_sampler internally (SDK training_client.py:896), so
+        # calling the standalone save first on the checkpoint path saved the
+        # identical weights twice: one run registered two model package
+        # versions ("initial" and "initial-bound") 13s apart, two 692 MB
+        # artifacts, plus a wasted ExecuteTrainingOperation and sequence
+        # number. The non-checkpoint path correctly produces one ("initial").
+        #
+        # If any of this fails, stop the session before re-raising: it was
+        # opened above, and no backend object exists yet for the caller's
+        # teardown to close, so without this the session would keep running
+        # unattended.
         try:
-            # Liveness-aware wait: a session that dies during the initial save
-            # would otherwise hang create() forever WHILE BILLING (no exception
-            # means the stop-on-failure below never fires). No event loop exists
-            # yet, so this polls the future in slices and describes in between.
-            result_with_liveness(
-                tc.save_weights_for_sampler("initial"),
-                svc,
-                session_name,
-                timeout=resolved_train_timeout,
-            )
-            # ARN-less client = base model, which IS the correct step-0 policy
-            # (LoRA starts at zero delta). Every later refresh returns a NEW
-            # client bound to the fresh checkpoint (see refresh_sampler); this
-            # initial client is only ever used for step-0 rollouts and the
-            # optional val-at-start baseline.
-            sampling_client = tc.create_sampling_client()
+            if cfg(args, "init_from_checkpoint"):
+                # A run initialized from a checkpoint does NOT start at the base
+                # model, so its step-0 client must be bound to the loaded
+                # weights. This single call saves, issues the
+                # loadWeightsForSampling bind, and returns the bound client.
+                #
+                # It is BLOCKING in the SDK (no APIFuture twin): it saves, then
+                # polls GetSamplingOperationResult every 2s until the bind
+                # completes, normally in a few seconds. One run appeared to take
+                # 1,873s because the client machine suspended right after the
+                # first poll, so the loop's own time.sleep spanned a 31-minute
+                # sleep. Do not run long sessions from a machine that can
+                # suspend: the session bills throughout.
+                #
+                # Unguarded, a session that dies inside this wait hangs create()
+                # forever WHILE BILLING (no exception means the stop-on-failure
+                # below never fires). Push it onto a thread so the wait can be
+                # polled with DescribeTrainingSession in between. That guard
+                # cannot help with a suspended client - it is suspended too -
+                # but it does catch a server-side death. Note it also means
+                # TRAIN_OP_TIMEOUT_SECONDS bounds this call, so leave that unset
+                # (the default) unless a run should fail rather than wait.
+                _t0 = time.monotonic()
+                sampling_client = result_with_liveness(
+                    _in_daemon_thread(tc.save_weights_and_get_sampling_client,
+                                      "initial-bound", name="initial-bind"),
+                    svc,
+                    session_name,
+                    timeout=resolved_train_timeout,
+                )
+                logger.info(
+                    "Setup: initial save + loadWeightsForSampling bind took "
+                    "%.1fs (checkpoint path)", time.monotonic() - _t0)
+            else:
+                # Save initial sampler weights so the session binds a sample
+                # path, then create the single SamplingClient reused for the
+                # whole run. Subsequent saves update the bound path and the same
+                # client reflects the new policy on its next request.
+                #
+                # The liveness-aware wait is for the same hang-while-billing
+                # reason as above. No event loop exists yet, so this polls the
+                # future in slices and describes in between.
+                _t0 = time.monotonic()
+                result_with_liveness(
+                    tc.save_weights_for_sampler("initial"),
+                    svc,
+                    session_name,
+                    timeout=resolved_train_timeout,
+                )
+                logger.info("Setup: initial save_weights_for_sampler took %.1fs",
+                            time.monotonic() - _t0)
+                # ARN-less client = base model, which IS the correct step-0
+                # policy (LoRA starts at zero delta). Every later refresh
+                # returns a NEW client bound to the fresh checkpoint (see
+                # refresh_sampler); this initial client is only ever used for
+                # step-0 rollouts and the optional val-at-start baseline.
+                sampling_client = tc.create_sampling_client()
         except BaseException:
             try:
                 tc.stop()
@@ -289,7 +319,8 @@ class ServiceBackend:
         return list(tokens)
 
     def make_sampling_params(
-        self, *, max_tokens: int, temperature: float, seed: Optional[int] = None
+        self, *, max_tokens: int, temperature: float, seed: Optional[int] = None,
+        top_p: Optional[float] = None,
     ) -> Any:
         SamplingParams = self._t["SamplingParams"]
         # Optional top_p / top_k / stop knobs. SamplingParams leaves these
@@ -297,6 +328,8 @@ class ServiceBackend:
         # run inherits the inference server's own defaults. Pinning them (and
         # the seed) makes sampling fully reproducible.
         extras = resolve_sampling_extras(self._args)
+        if top_p is not None:  # per-call override (validation sampling)
+            extras["top_p"] = float(top_p)
         if seed is not None:
             extras["seed"] = seed
         return SamplingParams(max_tokens=max_tokens, temperature=temperature, **extras)
@@ -373,7 +406,7 @@ class ServiceBackend:
         session's sample path - the pre-GA behavior - so after the service
         change every rollout sampled frozen base weights for the whole run:
         reward pinned at the base model's level with PPO clipping against a
-        never-moving behavior policy (measured: 40 flat steps on prod,
+        never-moving behavior policy (measured: 40 flat steps on the service,
         2026-08-24). ``save_weights_and_get_sampling_client`` performs the
         save, issues the explicit ``loadWeightsForSampling`` bind, and returns
         a client whose requests carry the checkpoint ARN.
@@ -412,37 +445,31 @@ class ServiceBackend:
         Slicing: ``tokens = obs + act``, ``input = tokens[:-1]``,
         ``target = tokens[1:]``, with per-token ``weights`` / ``logprobs`` /
         ``advantages`` zero over the ``obs_n - 1`` prompt positions and active
-        over the response. The service loss kernel does not take a per-datum
-        ``temperature`` tensor, so ``temperature`` is accepted for signature
-        parity but unused.
+        over the response. ``transition.advantage`` is either a scalar
+        (broadcast over the response) or a per-token list aligned with
+        ``act_tokens``. ``temperature`` is accepted for signature parity and
+        not sent; the recipes sample at the recommended temperature 1.0.
         """
-        obs_n = len(transition.obs_tokens)
-        act_n = len(transition.act_tokens)
-        assert act_n > 0, "empty action segment cannot be trained on"
+        return self._datum_from_fields(rl_datum_fields(transition))
 
-        ob_len_m1 = obs_n - 1
-        tokens = transition.obs_tokens + transition.act_tokens
-        input_tokens = tokens[:-1]
-        target_tokens = tokens[1:]
-
-        resp_n = len(input_tokens) - ob_len_m1
-        logprobs_seq = [0.0] * ob_len_m1 + list(transition.act_logprobs)
-        advantages_seq = [0.0] * ob_len_m1 + [transition.advantage] * resp_n
-        weights = [0.0] * ob_len_m1 + [1.0] * resp_n
-
-        seq_len = len(input_tokens)
-        assert (
-            len(target_tokens) == len(logprobs_seq) == len(advantages_seq)
-            == len(weights) == seq_len
-        )
-
+    def _datum_from_fields(self, f: dict) -> Any:
+        """A service ``Datum`` from pre-sliced per-token fields."""
         return make_datum(
-            input_tokens,
-            target_tokens,
-            weights,
-            logprobs=logprobs_seq,
-            advantages=advantages_seq,
+            f["input_tokens"],
+            f["target_tokens"],
+            f["weights"],
+            logprobs=f["logprobs"],
+            advantages=f["advantages"],
         )
+
+    def build_datums_for_episode(self, episode: "list[Any]", *, temperature: float,
+                                 max_sequence_length: int) -> "list[Any]":
+        """Datums for a whole episode, merging turns that extend by appending.
+
+        See :func:`base.rl_datum_fields_merged`.
+        """
+        return [self._datum_from_fields(f)
+                for f in rl_datum_fields_merged(episode, max_sequence_length)]
 
     def _loss_fn(self, loss_name: str) -> Any:
         LossFunction = self._t["LossFunction"]

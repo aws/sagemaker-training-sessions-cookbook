@@ -8,6 +8,7 @@ many rollouts are in flight against the sampler at once.
 from __future__ import annotations
 
 import asyncio
+import time
 import logging
 from dataclasses import dataclass
 
@@ -54,11 +55,34 @@ from .envs.gsm8k import (  # noqa: F401  # re-exported for callers
 # `tokenizer`, `env_factory`, and `template_fn` are passed through from `main()` / `run_training` (tasks 10 / 9): `GSM8KMultiTurnEnv` is stateful so each concurrent rollout needs its own fresh instance via `env_factory()`, and the tokenizer obtained via `training_client.get_tokenizer()` is needed for both `tokenizer.encode(prompt)` (build `obs_tokens` each turn) and `tokenizer.decode(act_tokens)` (turn the sampled tokens back into text the env can score).
 
 
+#: ``stop_reason`` values (case-insensitive, an enum's ``.value`` or name
+#: suffix) meaning the sampler hit ``max_tokens`` rather than a stop token.
+_LENGTH_STOP_REASONS = ("length", "max_tokens", "max_length")
+
+
+def sample_finish(sequence, max_tokens: "Optional[int]") -> "tuple[Optional[str], bool]":
+    """``(stop_reason, truncated)`` for one sampled sequence.
+
+    ``truncated`` is True when the sampler stopped on the token budget instead
+    of an end-of-turn / stop token: ``stop_reason`` is ``"length"`` (the SDKs'
+    ``StopReason``; also accepted: ``max_tokens`` / ``max_length``, any case,
+    enum or string). When the sequence carries no ``stop_reason``, a response
+    of ``max_tokens`` or more tokens counts as truncated (the convention of
+    ``tools/filter_by_pass_rate.py``).
+    """
+    raw = getattr(sequence, "stop_reason", None)
+    if raw is not None:
+        text = str(getattr(raw, "value", raw)).lower()
+        return text, any(text == r or text.endswith("." + r) for r in _LENGTH_STOP_REASONS)
+    n = len(getattr(sequence, "tokens", None) or [])
+    return None, bool(max_tokens) and n >= int(max_tokens)
+
+
 @dataclass
 class Transition:
     """One turn of one rollout episode.
 
-    `obs_tokens` captures the running prompt + history tokens at this turn; `act_tokens` / `act_logprobs` are the sampled assistant tokens and the per-token logprobs returned by the sampler. `advantage` is populated later by the advantage helpers (`compute_monte_carlo_advantages` / `compute_grouped_advantages`); it defaults to `0.0` so freshly-built transitions are immediately consumable by `build_training_datum` even before advantages are filled in.
+    `obs_tokens` captures the running prompt + history tokens at this turn; `act_tokens` / `act_logprobs` are the sampled assistant tokens and the per-token logprobs returned by the sampler. `advantage` is populated later by the advantage helpers (`compute_monte_carlo_advantages` / `compute_grouped_advantages`, or a distillation advantage function, which writes a per-token list); it defaults to `0.0` so freshly-built transitions are immediately consumable by `build_training_datum` even before advantages are filled in.
     """
 
     obs_tokens: list[int]
@@ -67,7 +91,15 @@ class Transition:
     reward: float
     done: bool
     env_type: str
-    advantage: float = 0.0
+    #: A scalar (broadcast over every action token, the RL default) or a
+    #: per-token list aligned with ``act_tokens`` (on-policy distillation).
+    advantage: "float | list[float]" = 0.0
+    #: Rollout context for advantage functions that need more than tokens:
+    #: ``prompt`` (the dataset row), ``observation`` / ``tools`` (the first
+    #: env observation, before templating), and ``step_info`` (the env's info
+    #: dict for this turn), ``stop_reason`` / ``truncated`` (see
+    #: :func:`sample_finish`). ``None`` on transitions built outside a rollout.
+    info: "Optional[dict]" = None
 
 
 @dataclass
@@ -164,6 +196,8 @@ async def rollout_one(
             sequence = result.sequences[0]
             act_tokens = list(sequence.tokens)
             act_logprobs = list(sequence.logprobs)
+            stop_reason, truncated = sample_finish(
+                sequence, getattr(sampling_params, "max_tokens", None))
         except SessionDeadError:
             # The session is terminal server-side: no retry can ever succeed.
             # Swallowing this like an ordinary sample failure turns a dead
@@ -179,8 +213,13 @@ async def rollout_one(
 
         # Env speaks plain text, not tokens. Decode for env.step().
         action_text = tokenizer.decode(act_tokens)
-        next_obs, reward, terminated, truncated, _step_info = env.step(action_text)
-        done = bool(terminated or truncated)
+        # Envs that grade a budget-truncated response differently (math's
+        # --truncation_reward) are told before grading; the env API is text-only.
+        note_truncated = getattr(env, "note_truncated", None)
+        if note_truncated is not None:
+            note_truncated(truncated)
+        next_obs, reward, terminated, env_truncated, step_info = env.step(action_text)
+        done = bool(terminated or env_truncated)
 
         transitions.append(
             Transition(
@@ -190,6 +229,14 @@ async def rollout_one(
                 reward=float(reward),
                 done=done,
                 env_type=env_type,
+                info={
+                    "prompt": prompt,
+                    "observation": observation,
+                    "tools": None,
+                    "step_info": step_info,
+                    "stop_reason": stop_reason,
+                    "truncated": truncated,
+                },
             )
         )
 
@@ -283,6 +330,8 @@ async def rollout_one_code(
             sequence = result.sequences[0]
             act_tokens = list(sequence.tokens)
             act_logprobs = list(sequence.logprobs)
+            stop_reason, truncated = sample_finish(
+                sequence, getattr(sampling_params, "max_tokens", None))
         except SessionDeadError:
             # The session is terminal server-side: no retry can ever succeed.
             # Swallowing this like an ordinary sample failure turns a dead
@@ -297,10 +346,10 @@ async def rollout_one_code(
             return []
 
         action_text = tokenizer.decode(act_tokens)
-        next_obs, reward, terminated, truncated, _step_info = await env.step_async(
+        next_obs, reward, terminated, env_truncated, step_info = await env.step_async(
             action_text
         )
-        done = bool(terminated or truncated)
+        done = bool(terminated or env_truncated)
 
         transitions.append(
             Transition(
@@ -310,6 +359,14 @@ async def rollout_one_code(
                 reward=float(reward),
                 done=done,
                 env_type=env_type,
+                info={
+                    "prompt": prompt,
+                    "observation": observation,
+                    "tools": tools,
+                    "step_info": step_info,
+                    "stop_reason": stop_reason,
+                    "truncated": truncated,
+                },
             )
         )
 
@@ -345,6 +402,15 @@ async def rollout_one_code(
     return transitions
 
 
+#: Envs whose grading is a coroutine: they run through :func:`rollout_one_code`.
+ASYNC_ENV_TYPES = ("code_rl", "migrationbench")
+
+
+def rollout_fn_for(args):
+    """:func:`rollout_one_code` for the async multi-turn envs, else :func:`rollout_one`."""
+    return rollout_one_code if cfg(args, "env_type") in ASYNC_ENV_TYPES else rollout_one
+
+
 async def collect_batch_async(
     prompts: list,
     sampling_client,
@@ -365,11 +431,7 @@ async def collect_batch_async(
         temperature=args.temperature,
     )
 
-    rollout_fn = (
-        rollout_one_code
-        if cfg(args, "env_type") == "code_rl"
-        else rollout_one
-    )
+    rollout_fn = rollout_fn_for(args)
 
     async def _one(prompt):
         async with sem:
@@ -399,8 +461,13 @@ async def collect_grouped_batch_streamed_async(
     template_fn,
     backend: "TrainingBackend",
     on_group_complete,
+    finish_times: list | None = None,
 ) -> list[list[list[Transition]]]:
     """Like :func:`collect_grouped_batch_async`, but reports each group as it finishes.
+
+    ``finish_times``, when given, receives the wall-clock time at which each
+    group's last episode finished decoding (before its callback runs), so the
+    caller can separate decode time from callback time.
 
     ``on_group_complete(group)`` (async) is awaited once per prompt-group, in
     COMPLETION order, the moment that group's K episodes are all done - this is
@@ -419,11 +486,7 @@ async def collect_grouped_batch_streamed_async(
         temperature=args.temperature,
     )
 
-    rollout_fn = (
-        rollout_one_code
-        if cfg(args, "env_type") == "code_rl"
-        else rollout_one
-    )
+    rollout_fn = rollout_fn_for(args)
 
     async def _one(prompt):
         async with sem:
@@ -441,6 +504,8 @@ async def collect_grouped_batch_streamed_async(
 
     async def _group(idx, prompt):
         episodes = await asyncio.gather(*[_one(prompt) for _ in range(K)])
+        if finish_times is not None:
+            finish_times.append(time.time())
         return idx, list(episodes)
 
     tasks = [asyncio.create_task(_group(i, p)) for i, p in enumerate(prompts)]
@@ -479,11 +544,7 @@ async def collect_grouped_batch_async(
         temperature=args.temperature,
     )
 
-    rollout_fn = (
-        rollout_one_code
-        if cfg(args, "env_type") == "code_rl"
-        else rollout_one
-    )
+    rollout_fn = rollout_fn_for(args)
 
     async def _one(prompt):
         async with sem:
@@ -534,11 +595,7 @@ async def collect_one_group_async(
     gives rollout ``i`` ``seed = seed_base + i``, distinct within the group so
     responses differ, deterministic across runs sharing the flag.
     """
-    rollout_fn = (
-        rollout_one_code
-        if cfg(args, "env_type") == "code_rl"
-        else rollout_one
-    )
+    rollout_fn = rollout_fn_for(args)
     shared_params = backend.make_sampling_params(
         max_tokens=args.max_tokens,
         temperature=args.temperature,

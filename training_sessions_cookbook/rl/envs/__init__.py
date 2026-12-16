@@ -1,9 +1,9 @@
 """Pluggable RL environment package.
 
-Environments are looked up by name in a registry. The two built-ins (GSM8K,
-code RL) are registered below; add your own with :func:`register_env` and the
-whole training loop, rollouts, advantages, off-by-k, metrics, checkpointing
--- works unchanged::
+Environments are looked up by name in a registry. The built-ins (GSM8K, code
+RL, IFEval) are registered below; add your own with :func:`register_env` and
+the whole training loop -- rollouts, advantages, off-by-k, metrics,
+checkpointing -- works unchanged::
 
     from training_sessions_cookbook.rl import envs
 
@@ -12,6 +12,19 @@ whole training loop, rollouts, advantages, off-by-k, metrics, checkpointing
 
     envs.register_env("my_task", lambda args: (lambda: MyEnv(args.dataset_path)))
     # now: build_parser(envs=("my_task",)) / --env_type my_task
+
+Held-out validation for a custom env needs no ValidationRunner changes. Two
+optional registry hooks plug it in (see :func:`register_env`):
+
+* ``val_dataset_builder(args) -> list[dict] | None``: the validation rows,
+  used when ``--val_dataset_path`` is unset (``None`` = no validation);
+* ``val_score(row, response_text, args) -> float``: the validation score of
+  one sampled response (1.0 = correct; ``val/accuracy`` counts 1.0s).
+
+ValidationRunner builds each validation prompt from a fresh env instance
+(``assign_problem(row["question"], row["answer"])`` + ``reset()``, exactly like
+a training rollout), samples ``--val_samples_per_prompt`` responses, and scores
+each with ``val_score`` (or, when unset, the env's own ``step()`` reward).
 
 Concrete env modules and their heavy dependencies (``datasets``, ``aiohttp``,
 ...) are imported lazily inside the built-in factory builders, so importing
@@ -26,7 +39,7 @@ from typing import Callable, Optional
 
 from .base import Env, Message, ToolCall, Transition
 from ..config import cfg
-from ..runstate import shared_dataset
+from ..runstate import set_shared_dataset, shared_dataset
 
 __all__ = [
     "Env",
@@ -37,6 +50,8 @@ __all__ = [
     "register_env",
     "registered_envs",
     "env_cli_args",
+    "env_val_dataset_builder",
+    "env_val_score",
 ]
 
 
@@ -46,12 +61,17 @@ class _EnvSpec:
     factory_builder: Callable[[object], Callable[[], "Env"]]
     #: Optional (parser) -> None hook adding this env's CLI flags.
     add_cli_args: Optional[Callable] = None
+    #: Optional (args) -> list[row] | None building the validation rows.
+    val_dataset_builder: Optional[Callable] = None
+    #: Optional (row, response_text, args) -> float validation score.
+    val_score: Optional[Callable] = None
 
 
 _REGISTRY: dict[str, _EnvSpec] = {}
 
 
-def register_env(name: str, factory_builder, add_cli_args=None) -> None:
+def register_env(name: str, factory_builder, add_cli_args=None, *,
+                 val_dataset_builder=None, val_score=None) -> None:
     """Register an environment under ``name`` (becomes a valid ``--env_type``).
 
     Args:
@@ -61,8 +81,14 @@ def register_env(name: str, factory_builder, add_cli_args=None) -> None:
             any flags you need off ``args``.
         add_cli_args: Optional ``(parser) -> None`` adding the environment's
             own CLI flags; included when a parser is built with this env.
+        val_dataset_builder: Optional ``(args) -> list[dict] | None``
+            returning the held-out validation rows (``{"question", "answer",
+            ...}``); used when ``--val_dataset_path`` is unset.
+        val_score: Optional ``(row, response_text, args) -> float`` scoring
+            one validation response; defaults to the env's ``step()`` reward.
     """
-    _REGISTRY[name] = _EnvSpec(factory_builder, add_cli_args)
+    _REGISTRY[name] = _EnvSpec(factory_builder, add_cli_args,
+                               val_dataset_builder, val_score)
 
 
 def registered_envs() -> tuple[str, ...]:
@@ -77,6 +103,18 @@ def env_cli_args(name: str):
             f"unknown env_type: {name!r} (registered: {sorted(_REGISTRY)})"
         )
     return _REGISTRY[name].add_cli_args
+
+
+def env_val_dataset_builder(name: str):
+    """The env's ``val_dataset_builder`` hook, or ``None`` (also for unknown names)."""
+    spec = _REGISTRY.get(name)
+    return spec.val_dataset_builder if spec else None
+
+
+def env_val_score(name: str):
+    """The env's ``val_score`` hook, or ``None`` (also for unknown names)."""
+    spec = _REGISTRY.get(name)
+    return spec.val_score if spec else None
 
 
 def get_env_factory(env_type: str, args) -> Callable[[], "Env"]:
@@ -98,6 +136,33 @@ def get_env_factory(env_type: str, args) -> Callable[[], "Env"]:
             f"unknown env_type: {env_type!r} (registered: {sorted(_REGISTRY)})"
         )
     return _REGISTRY[env_type].factory_builder(args)
+
+
+def eval_only(args) -> bool:
+    """True when this env is being built purely to SCORE pre-supplied prompts.
+
+    ``eval/checkpoints.py`` builds an env factory to reuse the env's grader and its
+    observation formatting, but supplies the prompts itself from the validation set
+    and never samples the env's own training dataset.  Loading that training split
+    anyway is not merely wasteful: it makes evaluation *impossible* wherever the
+    training file is absent, which is the normal case on an eval host that only ever
+    needed the benchmark.  Three builders did exactly that, and each failed
+    differently on the retention suite (2026-12-10):
+
+      * ``math`` -> ``FileNotFoundError: .../math/dapo_math_17k.jsonl not found``
+      * ``mcq``  -> ``ValueError: --env_type mcq needs --mcq_train_path``
+      * ``sciknoweval`` -> would read the train split for the same non-reason
+
+    ``eval/checkpoints.py`` already signalled the intent by calling
+    ``set_shared_dataset(args, [])`` immediately before ``get_env_factory``, but the
+    builders overwrote that with the training rows.  An empty shared dataset is not
+    a usable signal on its own because it is indistinguishable from "not set yet",
+    so the eval path sets this flag explicitly.
+
+    Training is unaffected: nothing on the train path sets ``env_eval_only``, so the
+    guarded branches behave exactly as before for every recipe.
+    """
+    return bool(getattr(args, "env_eval_only", False))
 
 
 # ---------------------------------------------------------------------------
@@ -150,5 +215,51 @@ def _code_rl_cli_args(parser) -> None:
     g.add_argument("--seed", type=int, default=0)
 
 
+# Instruction following (rl/envs/ifeval.py): IFTrain prompts, IFEval-checked.
+def _ifeval_factory_builder(args):
+    from .ifeval import build_ifeval_env_factory
+
+    return build_ifeval_env_factory(args)
+
+
+def _ifeval_val_dataset(args):
+    from .ifeval import build_ifeval_val_dataset
+
+    return build_ifeval_val_dataset(args)
+
+
+def _ifeval_val_score(row, response_text, args):
+    from .ifeval import ifeval_val_reward
+
+    return ifeval_val_reward(row, response_text, args)
+
+
+def _ifeval_cli_args(parser) -> None:
+    from ..config import default as default_knob
+
+    g = parser.add_argument_group("ifeval")
+    g.add_argument("--ifeval_train_dataset", default=default_knob("ifeval_train_dataset"),
+                   help="HF dataset of instruction-following training prompts "
+                        "(IFTrain shape: messages + ground_truth). Ignored when "
+                        "--dataset_path is set (a local IFTrain / IFEval-shaped file).")
+    g.add_argument("--ifeval_reward", choices=["strict", "fraction"],
+                   default=default_knob("ifeval_reward"),
+                   help="'strict': 1 when every constraint is satisfied, else 0. "
+                        "'fraction': the fraction of constraints satisfied.")
+    g.add_argument("--ifeval_constraints", choices=["all", "any"],
+                   default=default_knob("ifeval_constraints"),
+                   help="Keep training rows whose constraints are 'all' IFEval "
+                        "types (checkable), or 'any': rows with at least one, "
+                        "scored on the checkable ones only.")
+    g.add_argument("--ifeval_val", choices=["none", "ifeval"],
+                   default=default_knob("ifeval_val"),
+                   help="Validation rows when --val_dataset_path is unset: "
+                        "'ifeval' = google/IFEval (541 prompts; val/accuracy = "
+                        "prompt-level strict accuracy), or 'none'.")
+
+
 register_env("gsm8k", _gsm8k_factory_builder, _gsm8k_cli_args)
+register_env("ifeval", _ifeval_factory_builder, _ifeval_cli_args,
+             val_dataset_builder=_ifeval_val_dataset,
+             val_score=_ifeval_val_score)
 register_env("code_rl", _code_rl_factory_builder, _code_rl_cli_args)

@@ -25,6 +25,14 @@ matplotlib
 aiohttp
 datasets
 
+# langdetect and nltk are ONLY needed for the instruction-following env and
+# IFEval evaluation (--env_type ifeval, tools/eval_ifeval.py):
+#   - langdetect: IFEval's language checks.
+#   - nltk:       Punkt sentence counts matching the reference IFEval
+#                 (python -m nltk.downloader punkt_tab); regex fallback otherwise.
+langdetect
+nltk
+
 # mlflow and sagemaker-mlflow are ONLY needed when publishing training metrics
 # to a SageMaker managed MLflow tracking server / MLflow App via
 # --mlflow_tracking_uri. They are imported lazily and publishing is

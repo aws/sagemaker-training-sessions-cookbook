@@ -64,7 +64,9 @@ def _build_val_dataset(args):
       2. ``--val_dataset_path``: a JSONL/Parquet file (the legacy toy code set
          or a GSM8K set), graded by the local subprocess / GSM8K scorer.
 
-    For non-code envs only (2) applies. Returns ``None`` when neither is set.
+    For non-code envs (2) applies, then (3): the env's registered
+    ``val_dataset_builder(args)`` (see ``rl.envs.register_env``), capped by
+    ``--val_max_prompts``. Returns ``None`` when none yields a set.
     """
     if (
         cfg(args, "env_type") == "code_rl"
@@ -82,7 +84,13 @@ def _build_val_dataset(args):
         return load_dataset(
             args.val_dataset_path, cfg(args, "val_max_prompts")
         )
-    return None
+    from .envs import env_val_dataset_builder
+
+    builder = env_val_dataset_builder(cfg(args, "env_type"))
+    rows = builder(args) if builder is not None else None
+    if rows is not None and cfg(args, "val_max_prompts") is not None:
+        rows = rows[: cfg(args, "val_max_prompts")]
+    return rows
 
 
 class _EpochIter:

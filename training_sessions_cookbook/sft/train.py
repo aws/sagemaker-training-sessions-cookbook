@@ -1,12 +1,25 @@
+"""Supervised fine-tuning on a SageMaker Training Session.
+
+``--backend service`` (the default and only backend) opens a Training Session
+(``--base_model_arn``, ``--role_arn``, ``--model_package_group_arn``,
+``--output_s3_path``).
+
+``--template`` (e.g. ``hf`` with ``--reasoning off``) renders single-turn
+``{"messages": [user, assistant]}`` rows with the RL loop's prompt template, so
+the fine-tuned model is trained on the prompt format a later GRPO / OPD run
+samples it with (see :mod:`sft.data`). The final checkpoint's ``state_path``
+(``checkpoints.jsonl``) is what ``--init_from_checkpoint`` takes.
+"""
+
 from __future__ import annotations
 
 import argparse
 import asyncio
 import logging
 import time
+from types import SimpleNamespace
 
 import numpy as np
-from sagemaker.train.training_session import AdamParams, LossFunction
 
 from training_sessions_cookbook.service import checkpoint_utils
 from training_sessions_cookbook.service.console import (
@@ -31,16 +44,45 @@ logger = logging.getLogger(__name__)
 
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="SFT training on a SageMaker Training Session")
+#: Session inputs the service backend cannot run without.
+_SERVICE_REQUIRED = ("base_model_arn", "model_package_group_arn", "role_arn", "output_s3_path")
 
-    # SageMaker required
-    parser.add_argument("--training_session_name", type=str, default=None)
-    parser.add_argument("--base_model_arn", type=str, required=True)
-    parser.add_argument("--model_package_group_arn", type=str, required=True)
-    parser.add_argument("--role_arn", type=str, required=True)
-    parser.add_argument("--output_s3_path", type=str, required=True)
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="SFT training on a SageMaker Training Session")
+
+    parser.add_argument("--backend", choices=["service"], default="service",
+                        help="`service`: a SageMaker Training Session (needs the four "
+                             "session inputs below).")
+
+    # SageMaker (required for --backend service)
+    parser.add_argument("--training_session_name", type=str, default=None,
+                        help="Session / run name.")
+    parser.add_argument("--base_model_arn", type=str, default=None)
+    parser.add_argument("--model_package_group_arn", type=str, default=None)
+    parser.add_argument("--role_arn", type=str, default=None)
+    parser.add_argument("--output_s3_path", type=str, default=None)
     parser.add_argument("--region", type=str, default="us-west-2")
+
+    parser.add_argument("--base_model", type=str, default=None,
+                        help="Hugging Face id of the base model, read by --template auto "
+                             "and recorded in the run banner.")
+
+    # Prompt rendering
+    parser.add_argument("--template", default=None,
+                        choices=["qwen3_general", "gpt_oss", "gemma", "hf", "auto"],
+                        help="Render single-turn [user, assistant] rows with this RL "
+                             "--template (prompt = the RL rollout prompt for the user "
+                             "content, then the assistant content and its end-of-turn "
+                             "token), so SFT matches a later RL run's prompts. Unset = "
+                             "the built-in qwen3 multi-turn renderer.")
+    parser.add_argument("--reasoning", default="auto",
+                        choices=["off", "low", "medium", "high", "auto"],
+                        help="--template's reasoning knob, as in the RL loop.")
+    parser.add_argument("--assistant_end", default=None,
+                        help="With --template: text of the token(s) ending an assistant "
+                             "turn. Default: <|im_end|> if it is one token, else EOS.")
 
     # Model
     parser.add_argument("--lora_rank", type=int, default=64)
@@ -116,7 +158,11 @@ def parse_args(argv=None):
     config_path = parse_known_config_path(argv)
     if config_path is not None:
         apply_config_defaults(parser, config_path)
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    missing = [f"--{name}" for name in _SERVICE_REQUIRED if not getattr(args, name)]
+    if missing:
+        parser.error(f"--backend service requires {', '.join(missing)}")
+    return args
 
 
 # === Metrics and evaluation ===
@@ -162,11 +208,31 @@ def _actor_loss(result):
     return None
 
 
-async def evaluate(training_client, eval_batches, loss_fn, *, watchdog=None) -> dict[str, float]:
+def _weights(datum) -> list[float]:
+    w = datum.get("lossFnInputs", {}).get("weights", {})
+    return list(w["data"] if isinstance(w, dict) else w)
+
+
+def _nll_from_logprobs(fwd_result, batch) -> tuple[float, float]:
+    """``(sum of weighted NLL, sum of weights)`` from a forward's per-token log-probs."""
+    from training_sessions_cookbook.preference.train import _extract_logprobs
+
+    nll = total = 0.0
+    for logprobs, datum in zip(_extract_logprobs(fwd_result, batch), batch):
+        weights = _weights(datum)
+        nll -= sum(float(lp) * w for lp, w in zip(logprobs, weights) if w)
+        total += sum(weights)
+    return nll, total
+
+
+async def evaluate(training_client, eval_batches, loss_fn, *, watchdog=None,
+                   nll_from_logprobs: bool = False) -> dict[str, float]:
     """Run a forward-only pass on eval data and return ``eval/mean_nll``.
 
     ``watchdog`` (optional) fails the eval fast if the session dies
     server-side mid-pass, instead of hanging on results that can never arrive.
+    ``nll_from_logprobs`` computes the NLL exactly from the forward's per-token
+    log-probs instead of rescaling ``actor/loss``.
     """
     total_weighted = 0.0
     total_weights = 0.0
@@ -178,6 +244,11 @@ async def evaluate(training_client, eval_batches, loss_fn, *, watchdog=None) -> 
             fwd_result = await watchdog.guard(wait, what="eval forward")
         else:
             fwd_result = await wait
+        if nll_from_logprobs:
+            batch_nll_sum, batch_weight = _nll_from_logprobs(fwd_result, batch)
+            total_weighted += batch_nll_sum
+            total_weights += batch_weight
+            continue
         actor_loss = _actor_loss(fwd_result)
         if actor_loss is not None:
             batch_nll = compute_nll_from_actor_loss(actor_loss, batch)
@@ -197,6 +268,41 @@ async def evaluate(training_client, eval_batches, loss_fn, *, watchdog=None) -> 
 # === Training loop body ===
 #
 # Open the session, build the train/eval batches from the service tokenizer, then step through forward_backward + optim_step, logging metrics and saving checkpoints on the configured cadence.
+
+
+def _service_sdk() -> SimpleNamespace:
+    """The SageMaker SDK's loss and optimizer types (imported only on the service path)."""
+    from sagemaker.train.training_session import AdamParams, LossFunction
+
+    return SimpleNamespace(AdamParams=AdamParams, LossFunction=LossFunction)
+
+
+def build_prompt_fn(args, tokenizer):
+    """``observation -> list[int]`` for ``--template``, or ``None`` (the built-in renderer).
+
+    The RL loop's own template resolution (``rl.train.build_template_fn`` +
+    ``encode_prompt``), so an SFT datum's prompt tokens are exactly the RL
+    rollout prompt for the same user content.
+    """
+    template = getattr(args, "template", None)
+    if not isinstance(template, str) or not template:
+        return None
+    from training_sessions_cookbook.rl.prompts import encode_prompt
+    from training_sessions_cookbook.rl.train import build_template_fn
+
+    template_fn = build_template_fn(SimpleNamespace(
+        template=template, reasoning=getattr(args, "reasoning", "auto"),
+        base_model=getattr(args, "base_model", None)), tokenizer)
+    return lambda observation: encode_prompt(template_fn(observation), tokenizer)
+
+
+def _turn_end(args, tokenizer):
+    text = getattr(args, "assistant_end", None)
+    if not isinstance(text, str) or not text:
+        return None  # sft.data.default_turn_end_tokens
+    from training_sessions_cookbook.sft.data import _encode_text
+
+    return _encode_text(tokenizer, text)
 
 
 def _model_label(base_model_arn) -> str:
@@ -237,6 +343,7 @@ async def run_async(args, *, train_batches=None, eval_batches=None) -> None:
                     file_logging=True) as runlog:
         print_run_banner("SFT training run", {
             "training_session_name": session_name,
+            "backend": "service",
             "model": _model_label(args.base_model_arn),
             "dataset_path": args.dataset_path,
             "batch_size": args.batch_size,
@@ -295,15 +402,26 @@ async def run_async(args, *, train_batches=None, eval_batches=None) -> None:
 
 async def _train(args, session_name, runlog, svc, training_client, tokenizer,
                  resume_record=None, train_batches=None, eval_batches=None,
-                 watchdog=None):
+                 watchdog=None, *, loss_fn=None, make_adam=None,
+                 normalize_weights: bool = True, nll_from_logprobs: bool = False):
     """The training loop body (async, mirroring the RL path's call pattern).
 
     ``watchdog`` is the caller-owned :class:`SessionWatchdog`; the caller
     stops it in a ``finally`` so the poller never outlives the run on any
     exit path. ``None`` (programmatic callers) degrades to unguarded waits.
+
+    ``loss_fn`` / ``make_adam(learning_rate=, beta1=, beta2=, eps=)`` default
+    to the SageMaker SDK's cross-entropy and ``AdamParams``. A programmatic
+    caller can pass its own, together with ``normalize_weights=False`` for 0/1
+    datum weights and ``nll_from_logprobs`` for an exact eval NLL from the
+    forward's log-probs.
     """
     if watchdog is None:
         watchdog = NullWatchdog()
+    if loss_fn is None or make_adam is None:
+        sdk = _service_sdk()
+        loss_fn = loss_fn if loss_fn is not None else sdk.LossFunction.CROSS_ENTROPY
+        make_adam = make_adam if make_adam is not None else sdk.AdamParams
 
     # --- Dataset --------------------------------------------------------
     # Injected batches (list, or callable(tokenizer) -> batches) win; otherwise
@@ -314,6 +432,14 @@ async def _train(args, session_name, runlog, svc, training_client, tokenizer,
         train_batches = train_batches(tokenizer)
     if callable(eval_batches):
         eval_batches = eval_batches(tokenizer)
+    render = {}
+    if train_batches is None or (eval_batches is None and args.eval_every > 0):
+        render = dict(prompt_fn=build_prompt_fn(args, tokenizer),
+                      turn_end=_turn_end(args, tokenizer),
+                      normalize_weights=normalize_weights)
+        if render["prompt_fn"] is not None:
+            logger.info("Rendering with the RL prompt template: --template %s --reasoning %s",
+                        args.template, args.reasoning)
     if train_batches is not None:
         logger.info("Using injected training batches")
     else:
@@ -328,6 +454,7 @@ async def _train(args, session_name, runlog, svc, training_client, tokenizer,
             eval_ratio=args.eval_ratio,
             max_conversations=args.max_conversations,
             hf_split_name=args.train_split,
+            **render,
         )
     n_batches = len(train_batches)
     logger.info("Dataset: %d batches of %d", n_batches, args.batch_size)
@@ -351,6 +478,7 @@ async def _train(args, session_name, runlog, svc, training_client, tokenizer,
             eval_size=args.eval_size,
             eval_ratio=args.eval_ratio,
             hf_split_name=args.eval_split,
+            **render,
         )
         logger.info("Eval dataset: %d batches", len(eval_batches))
 
@@ -415,9 +543,9 @@ async def _train(args, session_name, runlog, svc, training_client, tokenizer,
             # through the async twins (pipelined on the session) and their
             # futures awaited in submission order.
             fb_future = await training_client.forward_backward_async(
-                batch, loss_fn=LossFunction.CROSS_ENTROPY
+                batch, loss_fn=loss_fn
             )
-            opt_future = await training_client.optim_step_async(AdamParams(
+            opt_future = await training_client.optim_step_async(make_adam(
                 learning_rate=lr,
                 beta1=args.adam_beta1,
                 beta2=args.adam_beta2,
@@ -463,7 +591,9 @@ async def _train(args, session_name, runlog, svc, training_client, tokenizer,
 
             # 6. Periodic eval. Runs a forward-only pass over the held-out batches every --eval_every steps; the eval NLL is merged into this step's record.
             if eval_batches and args.eval_every > 0 and step % args.eval_every == 0:
-                eval_metrics = await evaluate(training_client, eval_batches, LossFunction.CROSS_ENTROPY, watchdog=watchdog)
+                eval_metrics = await evaluate(training_client, eval_batches, loss_fn,
+                                              watchdog=watchdog,
+                                              nll_from_logprobs=nll_from_logprobs)
                 metrics.update(eval_metrics)
                 logger.info("  eval/mean_nll=%.4f", eval_metrics.get("eval/mean_nll", float("nan")))
 

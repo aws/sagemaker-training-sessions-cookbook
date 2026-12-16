@@ -57,7 +57,7 @@ def apply_config_defaults(parser: argparse.ArgumentParser, config_path: str) -> 
     dest_to_action = {a.dest: a for a in parser._actions}
     ignored = {"config", "git_hash"}
 
-    applied, unknown, nulled = {}, [], []
+    applied, unknown, nulled, bad_choice = {}, [], [], []
     for key, value in cfg.items():
         if key in ignored:
             continue
@@ -72,6 +72,30 @@ def apply_config_defaults(parser: argparse.ArgumentParser, config_path: str) -> 
             if value is None and action.default is not None:
                 nulled.append(key)
                 continue
+            # argparse validates `choices` only for values it PARSES off the
+            # command line - never for a default, and set_defaults() below
+            # installs these as defaults. So without this check every
+            # choices-constrained knob is unvalidated when it comes from a
+            # config file, and an invalid value does not error: it falls
+            # through to whatever branch the consumer treats as "not one of the
+            # ones I named". Measured on 2026-12-09 with Qwen3.5-9B: `reasoning`
+            # accepts ('off','low','medium','high','auto'), and rendering the
+            # prompt for an out-of-choices value shows BOTH "on" (shipped in
+            # gate_if_q35_9b_think.json and gate_if_q38_think.json) and a
+            # deliberate typo "banana" silently resolve to thinking-ON, exactly
+            # like `auto` - identical token ids. "on" happened to be the
+            # intended meaning, so those two gates are valid by luck; a typo in
+            # the other direction would have produced a thinking-OFF run
+            # labelled thinking-on, with nothing in any log to say so.
+            choices = getattr(action, "choices", None)
+            if choices is not None:
+                vals = value if isinstance(value, (list, tuple)) else [value]
+                if any(v not in choices for v in vals):
+                    bad_choice.append(
+                        f"{key}={value!r} (choose from "
+                        f"{', '.join(repr(c) for c in choices)})"
+                    )
+                    continue
             applied[key] = value
             if getattr(action, "required", False):
                 action.required = False
@@ -83,6 +107,14 @@ def apply_config_defaults(parser: argparse.ArgumentParser, config_path: str) -> 
             f"--config {config_path!r}: null value(s) for flag(s) with a real "
             f"default: {', '.join(sorted(nulled))}. Remove the key to keep the "
             "default, or give it a value."
+        )
+
+    # Fail, do not warn: a silently-wrong enum produces a run that is labelled
+    # one thing and trains as another, which is worse than no run at all.
+    if bad_choice:
+        raise SystemExit(
+            f"--config {config_path!r}: invalid value(s): "
+            + "; ".join(sorted(bad_choice))
         )
 
     if applied:

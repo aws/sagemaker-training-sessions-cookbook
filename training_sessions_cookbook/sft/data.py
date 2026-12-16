@@ -1,6 +1,8 @@
 """Data loading and tokenization for SFT via the SageMaker Training Session API.
 
-The tokenizer is the one the service resolves for the base model (``training_client.get_tokenizer()``), so client-side and service-side tokenization cannot diverge. The renderer emits the qwen3 chat layout (``<|im_start|>`` headers, an empty ``<think>`` block for the final assistant turn) as raw text and masks loss to assistant-response tokens only.
+The tokenizer is the one the service resolves for the base model (``training_client.get_tokenizer()``), so client-side and service-side tokenization cannot diverge. The default renderer emits the qwen3 chat layout (``<|im_start|>`` headers, an empty ``<think>`` block for the final assistant turn) as raw text and masks loss to assistant-response tokens only.
+
+With a ``prompt_fn`` (``sft.train --template``), a single-turn ``[user, assistant]`` conversation is instead rendered exactly as the RL loop renders a rollout: the prompt is ``prompt_fn(user content)`` (the RL ``--template`` / ``--reasoning`` path, e.g. the model-shipped chat template with thinking off), followed by the encoded assistant content and the end-of-turn token the sampler stops on. A model fine-tuned this way is trained on the very prompt format a later GRPO / OPD run samples it with.
 
 Each conversation becomes a plain datum dict the PySDK passes through:
   {"modelInput": {"chunks": [{"tokens": [...], "type": "encoded_text"}]},
@@ -146,16 +148,74 @@ def _render_supervised_tokens(
     return tokens, weights
 
 
+def _encode_text(tokenizer, text: str) -> list[int]:
+    try:
+        return list(tokenizer.encode(text, add_special_tokens=False))
+    except TypeError:  # minimal tokenizers without the keyword
+        return list(tokenizer.encode(text))
+
+
+def default_turn_end_tokens(tokenizer) -> list[int]:
+    """The token ending an assistant turn: ``<|im_end|>`` when it is one token, else EOS.
+
+    This is the token a chat model's sampler stops on (and includes in the
+    sampled sequence), so SFT targets end the way RL rollouts do.
+    """
+    ids = _encode_text(tokenizer, "<|im_end|>")
+    if len(ids) == 1:
+        return ids
+    eos = getattr(tokenizer, "eos_token_id", None)
+    if eos is None:
+        raise ValueError("cannot tell how an assistant turn ends: the tokenizer has no "
+                         "single-token <|im_end|> and no eos_token_id")
+    return [int(eos)]
+
+
+def _render_prompted_tokens(
+    messages: list[dict],
+    tokenizer,
+    prompt_fn,
+    turn_end: list[int],
+) -> tuple[list[int], list[float]]:
+    """Render ``[user, assistant]`` as ``prompt_fn(user) + encode(assistant) + turn_end``."""
+    roles = [m.get("role") for m in messages]
+    if roles != ["user", "assistant"]:
+        raise ValueError(
+            f"template rendering takes single-turn [user, assistant] conversations (the "
+            f"RL prompt shape); got roles {roles}")
+    prompt = [int(t) for t in prompt_fn(messages[0]["content"])]
+    content = messages[1].get("content", "")
+    if not isinstance(content, str):
+        raise ValueError("Only string message content is supported")
+    response = _encode_text(tokenizer, content) + list(turn_end)
+    return prompt + response, [0.0] * len(prompt) + [1.0] * len(response)
+
+
 def conversation_to_datum(
     messages: list[dict],
     tokenizer,
     max_length: int,
+    *,
+    prompt_fn=None,
+    turn_end: list[int] | None = None,
+    normalize_weights: bool = True,
 ) -> dict | None:
     """Convert a single conversation to a datum dict for the service API.
 
+    ``prompt_fn`` (``observation -> list[int]``) selects the template renderer
+    (see the module docstring; ``turn_end`` defaults to
+    :func:`default_turn_end_tokens`). ``normalize_weights`` scales each datum's
+    weights to sum to 1 (the service's convention); ``False`` keeps 0/1 weights,
+    which a token-mean cross-entropy trainer expects.
+
     Returns None if the conversation is too short or has no trainable (assistant-response) tokens after masking.
     """
-    tokens, weights = _render_supervised_tokens(messages, tokenizer)
+    if prompt_fn is not None:
+        if turn_end is None:
+            turn_end = default_turn_end_tokens(tokenizer)
+        tokens, weights = _render_prompted_tokens(messages, tokenizer, prompt_fn, turn_end)
+    else:
+        tokens, weights = _render_supervised_tokens(messages, tokenizer)
 
     if max_length is not None and len(tokens) > max_length:
         tokens = tokens[:max_length]
@@ -171,7 +231,8 @@ def conversation_to_datum(
     weight_sum = weights_arr.sum()
     if weight_sum <= 0:
         return None
-    weights_arr = weights_arr / weight_sum
+    if normalize_weights:
+        weights_arr = weights_arr / weight_sum
 
     return make_datum(input_tokens, target_tokens, weights_arr.tolist())
 
@@ -191,20 +252,30 @@ def build_sft_batches(
     eval_ratio: float = 0.1,
     max_conversations: int | None = None,
     hf_split_name: str | None = None,
+    *,
+    prompt_fn=None,
+    turn_end: list[int] | None = None,
+    normalize_weights: bool = True,
 ) -> list[list[dict]]:
     """Load dataset, tokenize all conversations, and split into batches.
 
     ``tokenizer`` is the service-resolved tokenizer (``training_client.get_tokenizer()``).
+    ``prompt_fn`` / ``turn_end`` / ``normalize_weights``: see :func:`conversation_to_datum`.
     """
     conversations = load_conversations(dataset_path, split=split, eval_size=eval_size, eval_ratio=eval_ratio, max_rows=max_conversations, hf_split_name=hf_split_name)
+    if prompt_fn is not None and turn_end is None:
+        turn_end = default_turn_end_tokens(tokenizer)
 
     datums = []
     skipped = 0
+    first_error = None
     for conv in conversations:
         try:
-            datum = conversation_to_datum(conv, tokenizer, max_length)
-        except Exception:
+            datum = conversation_to_datum(conv, tokenizer, max_length, prompt_fn=prompt_fn,
+                                          turn_end=turn_end, normalize_weights=normalize_weights)
+        except Exception as exc:
             datum = None
+            first_error = first_error or exc
         if datum is not None:
             datums.append(datum)
         else:
@@ -212,6 +283,8 @@ def build_sft_batches(
 
     if skipped > 0:
         logger.info(f"Skipped {skipped} conversations (too short or no assistant content)")
+    if first_error is not None:
+        logger.warning("Some conversations could not be rendered; first error: %r", first_error)
     logger.info(f"Tokenized {len(datums)} conversations into datums")
 
     batches = []

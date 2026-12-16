@@ -126,26 +126,43 @@ def test_service_backend_teardown_semantics():
 
 def test_create_stops_session_when_setup_fails():
     """A failure after the session opens but before the backend exists must
-    stop the session (nothing else holds a handle to it) and re-raise."""
+    stop the session (nothing else holds a handle to it) and re-raise.
+
+    Both setup paths are exercised, because they make DIFFERENT calls: the
+    non-checkpoint path saves and builds an ARN-less client, while the
+    checkpoint path makes the single save+bind call (which saves internally,
+    so the standalone save must not also run -- see
+    test_checkpoint_path_does_not_save_the_same_weights_twice).
+    """
     from unittest import mock
 
     from training_sessions_cookbook.rl.backends import service as svc_mod
 
-    svc, tc = mock.Mock(), mock.Mock()
-    tc.save_weights_for_sampler.return_value.result.side_effect = RuntimeError(
-        "checkpoint load failed"
-    )
-    args = mock.Mock(base_model_arn="arn:x", role_arn="arn:r",
-                     model_package_group_arn="arn:g", output_s3_path="s3://b/",
-                     lora_rank=8, lora_alpha=16, run_name="t")
-    with mock.patch.object(svc_mod, "open_session",
-                           return_value=(svc, tc, mock.Mock())):
-        try:
-            svc_mod.ServiceBackend.create(args)
-            raise AssertionError("expected RuntimeError")
-        except RuntimeError as e:
-            assert "checkpoint load failed" in str(e)
-    tc.stop.assert_called_once()
+    for from_checkpoint in (False, True):
+        svc, tc = mock.Mock(), mock.Mock()
+        if from_checkpoint:
+            tc.save_weights_and_get_sampling_client.side_effect = RuntimeError(
+                "checkpoint load failed"
+            )
+        else:
+            tc.save_weights_for_sampler.return_value.result.side_effect = (
+                RuntimeError("checkpoint load failed")
+            )
+        args = mock.Mock(
+            base_model_arn="arn:x", role_arn="arn:r",
+            model_package_group_arn="arn:g", output_s3_path="s3://b/",
+            lora_rank=8, lora_alpha=16, run_name="t",
+            init_from_checkpoint=("arn:x/6" if from_checkpoint else None),
+        )
+        with mock.patch.object(svc_mod, "open_session",
+                               return_value=(svc, tc, mock.Mock())):
+            try:
+                svc_mod.ServiceBackend.create(args)
+                raise AssertionError(
+                    f"expected RuntimeError (from_checkpoint={from_checkpoint})")
+            except RuntimeError as e:
+                assert "checkpoint load failed" in str(e)
+        tc.stop.assert_called_once()
 
 
 # --- resume batch cursor ----------------------------------------------------

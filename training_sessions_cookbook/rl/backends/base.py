@@ -30,7 +30,9 @@ loop and awaits the result off-loop so many rollouts stay in-flight at once
 
 from __future__ import annotations
 
+import os
 from typing import Any, Optional, Protocol, runtime_checkable
+
 from ..config import cfg
 
 
@@ -63,8 +65,8 @@ def build_loss_fn_config(args: Any) -> Optional[dict]:
 
     Reads ``--clip_low_threshold`` / ``--clip_high_threshold`` off ``args`` and
     returns the dict the SDK loss expects (keys ``clip_low_threshold`` /
-    ``clip_high_threshold``, absolute IS ratio bounds converted to verl
-    epsilons server-side). Returns ``None`` when NEITHER is set, so the backend
+    ``clip_high_threshold``, absolute IS ratio bounds converted to the
+    server's own epsilon parameters). Returns ``None`` when NEITHER is set, so the backend
     passes ``loss_fn_config=None`` and reproduces the historical default-clip
     behavior byte-for-byte, the plumbing is inert unless a threshold is
     explicitly provided. Only the keys that are set are included, so you can pin
@@ -81,6 +83,204 @@ def build_loss_fn_config(args: Any) -> Optional[dict]:
     if high is not None:
         config["clip_high_threshold"] = float(high)
     return config
+
+
+def rl_datum_fields(transition: Any) -> dict:
+    """The shifted per-token training fields for one rollout transition.
+
+    Slicing: ``tokens = obs + act``, ``input = tokens[:-1]``,
+    ``target = tokens[1:]``, with per-token ``weights`` / ``logprobs`` /
+    ``advantages`` zero over the ``obs_n - 1`` prompt positions and active over
+    the response. ``transition.advantage`` is either a scalar (broadcast over
+    the response) or a per-token list aligned with ``act_tokens``. Returns a
+    dict with keys ``input_tokens``, ``target_tokens``, ``weights``,
+    ``logprobs``, ``advantages`` (all the same length); each backend wraps
+    them in its own datum type.
+    """
+    obs_n = len(transition.obs_tokens)
+    act_n = len(transition.act_tokens)
+    assert act_n > 0, "empty action segment cannot be trained on"
+
+    ob_len_m1 = obs_n - 1
+    tokens = transition.obs_tokens + transition.act_tokens
+    input_tokens = tokens[:-1]
+    target_tokens = tokens[1:]
+
+    resp_n = len(input_tokens) - ob_len_m1
+    logprobs_seq = [0.0] * ob_len_m1 + list(transition.act_logprobs)
+    # A scalar advantage is broadcast over the response (RL); a per-token
+    # list (on-policy distillation) is placed position-for-position.
+    if isinstance(transition.advantage, (list, tuple)):
+        assert len(transition.advantage) == act_n, (
+            f"per-token advantage has {len(transition.advantage)} values "
+            f"for {act_n} action tokens"
+        )
+        response_advantages = [float(a) for a in transition.advantage]
+    else:
+        response_advantages = [transition.advantage] * resp_n
+    advantages_seq = [0.0] * ob_len_m1 + response_advantages
+    weights = [0.0] * ob_len_m1 + [1.0] * resp_n
+
+    seq_len = len(input_tokens)
+    assert (
+        len(target_tokens) == len(logprobs_seq) == len(advantages_seq)
+        == len(weights) == seq_len
+    )
+    return {
+        "input_tokens": input_tokens,
+        "target_tokens": target_tokens,
+        "weights": weights,
+        "logprobs": logprobs_seq,
+        "advantages": advantages_seq,
+    }
+
+
+def _is_prefix(seq: list, candidate: list) -> bool:
+    """Whether ``seq`` is a prefix of ``candidate``."""
+    return len(seq) <= len(candidate) and seq == candidate[: len(seq)]
+
+
+def rl_datum_fields_merged(episode: "list[Any]", max_sequence_length: int) -> "list[dict]":
+    """One episode -> as few training sequences as the extension property allows.
+
+    A multi-turn rollout produces one transition per turn, and turn *n*'s observation
+    *contains* turns 1..n-1 as a prefix: the conversation grows by appending. Training each
+    transition separately therefore re-runs forward and backward over every earlier prefix, so
+    prompt compute grows with the square of the episode length while the training signal grows
+    linearly. Measured on MigrationBench (39 turns/episode): 57.4M tokens through the trainer per
+    step to place a loss on 568K action tokens - a 100:1 ratio, against ~1:1 for a single-turn
+    run, and ~50 minutes per step.
+
+    Merging exploits that prefix structure. Each turn contributes only its newly revealed
+    observation suffix plus its action tokens, so the whole episode becomes ONE sequence whose
+    per-token ``weights`` are ``0.0`` on observation positions (initial prompt, tool results)
+    and ``1.0`` on model-action positions. The loss denominator counts only action positions, so
+    the gradient is unchanged; what changes is that the prefix is encoded once.
+
+    Two cases need care, and both are handled:
+
+    * **The extension property breaks.** Context compaction or thinking-stripping can make turn
+      *n*'s observation NOT a continuation of what came before. Merging blindly would train on a
+      sequence the model never saw, so the accumulator is flushed and a fresh one started.
+    * **The budget would be exceeded.** If appending a turn would push the accumulator past
+      ``max_sequence_length``, flush first and restart with that turn's full observation - so a
+      turn's action tokens always land in some datum rather than being silently cut from the
+      tail.
+
+    Returns a list of field dicts shaped exactly like :func:`rl_datum_fields`, so a backend wraps
+    them with the same code. A sequence with no trainable position is dropped.
+    """
+    out: list[dict] = []
+    seq: list[int] = []
+    lp: list[float] = []
+    adv: list[float] = []
+    wt: list[float] = []
+
+    def flush() -> None:
+        nonlocal seq, lp, adv, wt
+        # Need two tokens to form one next-token pair, and at least one trainable position.
+        if len(seq) >= 2 and any(wt[1:]):
+            fields = {
+                "input_tokens": seq[:-1],
+                "target_tokens": seq[1:],
+                "weights": wt[1:],
+                "logprobs": lp[1:],
+                "advantages": adv[1:],
+            }
+            if len(fields["input_tokens"]) > max_sequence_length:
+                # Keep the tail: the most recent turns carry the action tokens.
+                for k in fields:
+                    fields[k] = fields[k][-max_sequence_length:]
+            n = len(fields["input_tokens"])
+            assert all(len(v) == n for v in fields.values())
+            if any(fields["weights"]):
+                out.append(fields)
+        seq, lp, adv, wt = [], [], [], []
+
+    for tr in episode:
+        obs, act = list(tr.obs_tokens), list(tr.act_tokens)
+        assert len(act) == len(tr.act_logprobs), (
+            f"action/logprob mismatch: {len(act)} tokens vs {len(tr.act_logprobs)} logprobs")
+        if not act:
+            continue
+        if not seq:
+            delta = obs
+        elif _is_prefix(seq, obs):
+            delta = obs[len(seq):]
+        else:
+            flush()            # extension property broke
+            delta = obs
+        if seq and len(seq) + len(delta) + len(act) > max_sequence_length:
+            flush()            # would overflow the budget
+            delta = obs
+        if isinstance(tr.advantage, (list, tuple)):
+            assert len(tr.advantage) == len(act), (
+                f"per-token advantage has {len(tr.advantage)} values for {len(act)} action tokens")
+            act_adv = [float(a) for a in tr.advantage]
+        else:
+            act_adv = [float(tr.advantage)] * len(act)
+        seq.extend(delta); lp.extend([0.0] * len(delta))
+        adv.extend([0.0] * len(delta)); wt.extend([0.0] * len(delta))
+        seq.extend(act); lp.extend(list(tr.act_logprobs))
+        adv.extend(act_adv); wt.extend([1.0] * len(act))
+    flush()
+    return out
+
+
+def _resolve_op_timeout(env_var: str = "OP_TIMEOUT_SECONDS") -> float | None:
+    """Read the per-operation wait ceiling from the environment.
+
+    ``None`` (the default) means wait for the service. That is deliberate: the
+    service already bounds the work, and a client ceiling below the service's own
+    envelope turns *slow* into *dead* without reclaiming anything.
+
+    * A training operation is bounded per attempt by the session manager
+      (10 minutes for ``forward_backward``, 5 for ``optim_step`` and
+      ``save_weights``) and retried a few times, so a genuinely stuck operation
+      comes back ``Failed`` on its own. Giving up sooner is strictly worse:
+      operations execute in sequence order, so the only thing a client-side
+      expiry can do is end the session, and the abandoned operation keeps
+      running on the engine regardless.
+    * A sample request has no per-request service ceiling; the session's own
+      lifetime is the outer bound. Waiting therefore trades a fast local signal
+      for not discarding a rollout that is merely queued behind other tenants.
+
+    Set ``OP_TIMEOUT_SECONDS`` to a positive number of seconds to restore a
+    ceiling (useful when a run should fail rather than sit in a queue); ``0``,
+    an empty value, or ``none`` keep the wait unbounded.
+    """
+    raw = os.environ.get(env_var, "").strip()
+    if not raw or raw.lower() == "none":
+        return None
+    value = float(raw)
+    return value if value > 0 else None
+
+
+def _resolve_class_timeout(env_var: str) -> float | None:
+    """Per-class ceiling: the class-specific env var wins, else the shared one.
+
+    Training operations and sample requests have different waiting economics
+    (see :func:`_resolve_op_timeout`): training ops are bounded per attempt by
+    the session manager so a client ceiling mostly turns *slow* into *dead*,
+    while sample requests can legitimately queue behind other tenants for a
+    long time. ``TRAIN_OP_TIMEOUT_SECONDS`` / ``SAMPLE_OP_TIMEOUT_SECONDS``
+    override per class; ``OP_TIMEOUT_SECONDS`` is the shared fallback for both.
+
+    Called at BACKEND CONSTRUCTION, not at import: resolving env at import
+    froze the values for the process lifetime (an env change after import
+    silently did nothing) and forced tests to reload the module to exercise
+    different settings.
+    """
+    if os.environ.get(env_var, "").strip():
+        return _resolve_op_timeout(env_var)
+    return _resolve_op_timeout("OP_TIMEOUT_SECONDS")
+
+
+#: Sentinel distinguishing "not passed" from an explicit ``None``. ``None`` is
+#: a meaningful timeout value (unbounded), so it cannot double as "use the env
+#: default": a caller must be able to request unbounded waits even when
+#: ``OP_TIMEOUT_SECONDS`` is set in the environment.
+_UNSET: object = object()
 
 
 @runtime_checkable
@@ -225,6 +425,16 @@ class TrainingBackend(Protocol):
     # package recorded on the run log.
 
     @property
+    def build_datums_for_episode(self, episode: "list[Any]", *, temperature: float,
+                                 max_sequence_length: int) -> "list[Any]":
+        """Training datums for one whole episode, merging turns that extend by appending.
+
+        Default implementation: :func:`rl_datum_fields_merged` then the backend's own wrapper.
+        One sequence per episode instead of one per turn, which is what makes a long agentic
+        rollout affordable - see that function for the measured 100:1 compute-to-signal ratio.
+        """
+        ...
+
     def training_client(self):
         """The SDK ``TrainingClient`` behind this backend."""
         ...

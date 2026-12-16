@@ -33,6 +33,16 @@ code-rl = [
 # training metrics to MLflow via --mlflow_tracking_uri (a SageMaker managed
 # MLflow App ARN or any MLflow tracking URI). Imported lazily; training runs
 # fine without them.
+# datasets + langdetect + nltk are only needed for the instruction-following
+# env and IFEval evaluation (--env_type ifeval, tools/eval_ifeval.py).
+# langdetect backs IFEval's language checks; nltk's Punkt models (after
+# `python -m nltk.downloader punkt_tab`) make sentence counts match the
+# reference implementation exactly (a regex fallback is used otherwise).
+ifeval = [
+    "datasets",
+    "langdetect",
+    "nltk",
+]
 mlflow = [
     "mlflow",
     "sagemaker-mlflow",

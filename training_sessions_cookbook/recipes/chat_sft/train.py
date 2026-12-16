@@ -23,11 +23,12 @@ service-resolved tokenizer only exists once the session opens::
     await run_async(args, train_batches=my_batches)   # use run(...) in scripts
 """
 
-from training_sessions_cookbook.sft.train import build_parser, run
+from training_sessions_cookbook.sft.train import parse_args, run
 
 
 def main() -> None:
-    args = build_parser().parse_args()
+    # parse_args (not build_parser().parse_args()) so --config presets apply.
+    args = parse_args()
     run(args)
 
 

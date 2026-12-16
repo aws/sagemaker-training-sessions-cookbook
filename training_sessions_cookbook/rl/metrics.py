@@ -14,6 +14,7 @@ from typing import Optional
 
 from training_sessions_cookbook.service import append_metrics
 from training_sessions_cookbook.service.console import console_print, format_metric_values, print_kv_table
+from .advantages import advantage_values, mean_advantage
 from .config import cfg
 from .runstate import run_artifacts
 
@@ -45,11 +46,12 @@ def compute_reward_stats(episodes: list) -> dict:
 def compute_advantage_stats(transitions: list) -> dict:
     """Compute advantage_mean, advantage_std, advantage_min, advantage_max.
 
-    Operates on a flat list of Transition objects. Returns zeros when the list is empty.
+    Operates on a flat list of Transition objects. Returns zeros when the list is empty. Scalar advantages contribute one value per transition; per-token advantages (on-policy distillation) contribute one value per action token.
     """
-    if not transitions:
+    values = [v for t in transitions for v in advantage_values(t)]
+    if not values:
         return {"advantage_mean": 0.0, "advantage_std": 0.0, "advantage_min": 0.0, "advantage_max": 0.0}
-    arr = np.array([t.advantage for t in transitions])
+    arr = np.array(values)
     return {
         "advantage_mean": float(arr.mean()),
         "advantage_std": float(arr.std()),
@@ -103,6 +105,7 @@ def compute_token_turn_stats(episodes: list, transitions: list) -> dict:
             "total_turns": 0, "total_episodes": 0,
             "total_ac_tokens": 0, "total_ob_tokens": 0,
             "frac_max_turns_reached": 0.0,
+            "frac_truncated": 0.0,
         }
     ac = [len(t.act_tokens) for t in flat]
     ob = [len(t.obs_tokens) for t in flat]
@@ -111,21 +114,58 @@ def compute_token_turn_stats(episodes: list, transitions: list) -> dict:
     # early on a reward-driven done: >1 turn and a done final transition.
     # Single-turn envs report 0 by construction.
     max_turns_hits = sum(1 for ep in non_empty if len(ep) > 1 and ep[-1].done)
+    # Turns the sampler cut at --max_tokens (no stop token; Transition.info
+    # "truncated", set by the rollout functions). 1 - this is the finished rate.
+    truncated = sum(1 for t in flat if (t.info or {}).get("truncated"))
     n = len(ac)
     mean_ac = sum(ac) / n
     var_ac = sum((x - mean_ac) ** 2 for x in ac) / n
+    # Percentiles as well as mean/min/max: a length pathology shows up as a shifted p95 long
+    # before it moves the mean, and both of our AIME failures were length pathologies that a
+    # single number hid (the 3.8 teacher pulled the student 27.4K -> 8.0K).
+    def _pct(xs, q):
+        if not xs:
+            return 0.0
+        ordered = sorted(xs)
+        return float(ordered[min(len(ordered) - 1, int(q * (len(ordered) - 1)))])
+
+    # Verifier outcome breakdown. The envs' score functions already distinguish these - a
+    # response with no parseable answer is a DIFFERENT failure from one that answered and got it
+    # wrong, and conflating them hides whether a drop is a format collapse or a capability loss.
+    # Keys are present only when the env sets them, so this is a no-op for envs that do not.
+    graded = [t for t in flat if (t.info or {}) and "passed" in (t.info or {})]
+    verify: dict = {}
+    if graded:
+        g = len(graded)
+        n_pass = sum(1 for t in graded if (t.info or {}).get("passed"))
+        n_fmt = sum(1 for t in graded if (t.info or {}).get("format_ok"))
+        n_unparseable = g - n_fmt
+        verify = {
+            "verify_graded": float(g),
+            "verify_pass_frac": n_pass / g,
+            "verify_format_ok_frac": n_fmt / g,
+            "verify_fail_unparseable_frac": n_unparseable / g,
+            # answered, but the answer was wrong
+            "verify_fail_wrong_frac": max(n_fmt - n_pass, 0) / g,
+        }
     return {
         "ac_tokens_per_turn": mean_ac,
         "ob_tokens_per_turn": sum(ob) / n,
         "response_tokens_min": float(min(ac)),
         "response_tokens_max": float(max(ac)),
         "response_tokens_std": var_ac ** 0.5,
+        "response_tokens_p50": _pct(ac, 0.50),
+        "response_tokens_p95": _pct(ac, 0.95),
+        "prompt_tokens_p50": _pct(ob, 0.50),
+        "prompt_tokens_p95": _pct(ob, 0.95),
+        **verify,
         "turns_per_episode": sum(turns_per_ep) / len(turns_per_ep),
         "total_turns": int(n),
         "total_episodes": int(len(non_empty)),
         "total_ac_tokens": int(sum(ac)),
         "total_ob_tokens": int(sum(ob)),
         "frac_max_turns_reached": max_turns_hits / len(non_empty),
+        "frac_truncated": truncated / n,
     }
 
 
@@ -186,7 +226,7 @@ def record_trajectories(
                     "prompt": _decode(t.obs_tokens),
                     "response": _decode(t.act_tokens),
                     "reward": float(t.reward),
-                    "advantage": float(t.advantage),
+                    "advantage": mean_advantage(t),
                     "done": bool(t.done),
                     "num_prompt_tokens": len(t.obs_tokens),
                     "num_response_tokens": len(t.act_tokens),
@@ -218,7 +258,7 @@ def episodes_to_rollout_dicts(episodes: list, tokenizer, cap: int) -> list:
                 "prompt": _decode(t.obs_tokens),
                 "response": _decode(t.act_tokens),
                 "reward": float(t.reward),
-                "advantage": float(t.advantage),
+                "advantage": mean_advantage(t),
                 "done": bool(t.done),
             }
             for t in episode
@@ -320,6 +360,22 @@ class MetricsLogger:
         record["time/sample_seconds"] = sample_seconds
         record["time/train_seconds"] = train_seconds
         record["time/step_total_seconds"] = step_total_seconds
+
+        # THROUGHPUT. vLLM's own stats logger is off in our engines (grep "throughput" in a server
+        # log returns nothing), so this is the only recorded tok/s on the training side. Decode
+        # rate is the number that exposes an engine misconfiguration: KV cache is reserved against
+        # `max_model_len`, not actual response length, so a profile declaring 131072 while we
+        # generate ~3.5k tokens caps concurrency ~37x below what the arena could hold - and
+        # without this metric that shows up only as "the job feels slow".
+        #
+        # Action tokens over SAMPLE seconds (not step total): this is generation rate, so it must
+        # exclude the forward/backward. total_ac_tokens comes from compute_token_turn_stats above.
+        _ac = record.get("rollout/total_ac_tokens")
+        if _ac is not None and sample_seconds and sample_seconds > 0:
+            record["time/gen_tokens_per_s"] = float(_ac) / float(sample_seconds)
+        # Share of the step spent generating vs training - tells you which side to optimise.
+        if step_total_seconds and step_total_seconds > 0:
+            record["time/sample_frac_of_step"] = float(sample_seconds or 0.0) / float(step_total_seconds)
 
         # Config
         record["config/learning_rate"] = effective_lr

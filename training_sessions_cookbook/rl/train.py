@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import json
 import logging
 import time
 import warnings
@@ -19,7 +18,7 @@ from training_sessions_cookbook.service.runlog import RunLog
 from .envs import env_cli_args, get_env_factory, registered_envs
 from .backends import make_backend
 from .config import cfg, default as default_knob
-from .dataset import load_dataset
+from .dataset import _build_val_dataset, load_dataset
 from .prompts import (
     TEMPLATE_FACTORY,
     apply_auto,
@@ -119,14 +118,14 @@ def build_parser(
 
     # --- Backend group ---------------------------------------------------
     # The training loop drives every backend through the TrainingBackend
-    # protocol (see rl/backends/base.py); the cookbook ships the `service`
-    # backend, which runs on the SageMaker Training Sessions PySDK and reads
-    # --role_arn / --model_package_group_arn / --output_s3_path / --base_model_arn.
+    # protocol (see rl/backends/base.py). `service` runs on the SageMaker
+    # Training Sessions PySDK and reads --role_arn / --model_package_group_arn /
+    # --output_s3_path / --base_model_arn.
     bkd = parser.add_argument_group("backend")
     bkd.add_argument(
         "--backend",
         choices=["service"],
-        default="service",
+        default=default_knob("backend"),
         help="Training backend. `service` uses the SageMaker Training Sessions "
              "PySDK; reads --role_arn / --model_package_group_arn / "
              "--output_s3_path / --base_model_arn.",
@@ -151,6 +150,32 @@ def build_parser(
              "path with a warning. Gains scale with how compute-heavy the "
              "forward_backward is. Default 4; 0 = one monolithic call.",
     )
+    pipe.add_argument(
+        "--max_fb_request_bytes", type=int,
+        default=default_knob("max_fb_request_bytes"),
+        help="Cap one forward_backward request's serialized DatumList at N "
+             "bytes, splitting a sub-batch across consecutive requests when it "
+             "would exceed that. The service rejects a DatumList over 11 MB, "
+             "and --fb_stream_chunks bounds a sub-batch by group COUNT, not "
+             "size: responses lengthen as RL trains, so a sub-batch that fits "
+             "early can overflow later (seen on the service at 11.19 MB once "
+             "response_tokens_p50 had nearly doubled). Gradients accumulate "
+             "across the split, so the weight update is unchanged. Default 8 MB, "
+             "which also stays under the SDK's own 10 MB chunk budget - that "
+             "budget is applied to an estimate running ~1.25x low on RL datums. "
+             "0 = never split.",
+    )
+    pipe.add_argument(
+        "--advantage_concurrency", type=int,
+        default=default_knob("advantage_concurrency"),
+        help="With --fb_stream_chunks, run the advantage stage of up to N "
+             "completed groups at once. For OPD that stage is the teacher's "
+             "compute_logprobs, so 0 (the default) keeps exactly one teacher "
+             "request in flight however many rollouts are waiting. Raise "
+             "--teacher_max_concurrency with it, since that cap also applies. "
+             "The weight update is unchanged: every group still lands in the "
+             "same step's forward_backward before optim_step.",
+    )
     mdl.add_argument("--lora_alpha", type=int, default=64)
 
     # --- Service group ---------------------------------------------------
@@ -166,6 +191,14 @@ def build_parser(
                      help="Model package group for checkpoints (service backend).")
     svc.add_argument("--output_s3_path", default=None,
                      help="S3 path for model/checkpoint outputs (service backend).")
+    svc.add_argument(
+        "--init_from_checkpoint", default=None,
+        help="Start from a saved checkpoint's weights (a model package ARN, e.g. "
+             "an SFT run's final checkpoint, with matching --lora_rank / "
+             "--lora_alpha) with a fresh optimizer, instead of "
+             "a zero LoRA adapter. For chained recipes. Note: an ARN-less "
+             "sampling client (distillation --teacher base) still serves the "
+             "untouched BASE model, not this checkpoint.")
     svc.add_argument("--training_session_name", default=None,
                      help="Custom training session name (service backend; default auto-generated).")
     svc.add_argument(
@@ -227,7 +260,7 @@ def build_parser(
     # bounds (clamp the IS ratio π_current/π_behavior into
     # [clip_low_threshold, clip_high_threshold]). Both default to None → the
     # SDK loss uses its own built-in clip (behavior byte-identical to before).
-    # The service converts these to verl epsilons internally
+    # The service converts these to its own epsilon parameters internally
     # (clip_ratio_low = 1 - low, clip_ratio_high = high - 1), so e.g.
     # --clip_low_threshold 1.0 --clip_high_threshold 6.0 clamps the ratio to
     # [1, 6] (a wide asymmetric upper clip, useful for cispo under off-policy
@@ -319,6 +352,27 @@ def build_parser(
     rol = parser.add_argument_group("rollout")
     rol.add_argument("--num_rollout_workers", type=int, default=4)
     rol.add_argument("--max_turns", type=int, default=5)
+    rol.add_argument("--truncation_reward", type=float, default=None,
+                     help="Reward for a response cut at --max_tokens (sampler stop_reason "
+                          "'length'), replacing its grade; the counterpart of code_rl's "
+                          "--context_overflow_reward (e.g. -0.1). Unset = off: graded like any "
+                          "other response. Honoured by math and ifeval, which is why it is here "
+                          "rather than in one env's own group. It is the only pressure against "
+                          "NON-TERMINATION: a looping response that is cut can still satisfy the "
+                          "constraints it happens to mention and score 1.0, so the raw grade "
+                          "gives GRPO no gradient against looping.")
+    rol.add_argument(
+        "--merge_turns",
+        action=argparse.BooleanOptionalAction,
+        default=default_knob("merge_turns"),
+        help="Train a multi-turn episode as ONE sequence instead of one per turn. Each turn's "
+             "observation contains the previous turns as a prefix, so per-turn datums re-run "
+             "forward/backward over every earlier prefix: prompt compute grows with the square "
+             "of the episode length while the loss still lands only on action tokens. Measured "
+             "on MigrationBench (39 turns/episode): 57.4M trainer tokens per step for 568K "
+             "scored tokens, ~50 min/step. Merging makes that linear. No effect on single-turn "
+             "envs, where an episode is one turn.",
+    )
     rol.add_argument(
         "--template",
         choices=["qwen3_general", "qwen3_game", "gpt_oss", "gemma", "hf", "auto", "no"],
@@ -460,6 +514,11 @@ def build_parser(
              "file path. Takes precedence over --val_dataset_path for code_rl. "
              "Cap the number of problems with --val_max_prompts.",
     )
+    val.add_argument("--val_temperature", type=float, default=None,
+                     help="Sampling temperature for validation (default: the "
+                          "training --temperature).")
+    val.add_argument("--val_top_p", type=float, default=None,
+                     help="Nucleus top_p for validation (default: --top_p).")
     val.add_argument("--val_every", type=int, default=50,
                      help="Run validation every N training steps")
     val.add_argument("--val_examples", type=int, default=5,
@@ -469,6 +528,25 @@ def build_parser(
                           "(deterministic head-slice). Defaults to using the "
                           "full file. Use e.g. 50 to keep periodic validation "
                           "fast on a large held-out set.")
+    val.add_argument(
+        "--val_samples_per_prompt", type=int,
+        default=default_knob("val_samples_per_prompt"),
+        help="Responses sampled per validation prompt (at --temperature). "
+             "val/accuracy is then the mean over all N samples (avg@N) and "
+             "val/pass_at_k the fraction of prompts with at least one correct "
+             "sample (pass@N, reported only when N > 1). Default 1.",
+    )
+    val.add_argument(
+        "--val_truncated_zero",
+        action=argparse.BooleanOptionalAction,
+        default=default_knob("val_truncated_zero"),
+        help="Score a validation sample that stopped on the token budget as 0 instead of "
+             "grading the partial text (default on; --no-val_truncated_zero restores the old "
+             "behaviour). A truncated reasoning response contains no answer, so grading it "
+             "credits every 'contains X' constraint its chain of thought happens to satisfy; "
+             "measured on IFEval at 64K, that gave a looping model 0.187 on samples that never "
+             "answered. Reported as val/frac_truncated.",
+    )
     val.add_argument(
         "--val_at_start",
         action=argparse.BooleanOptionalAction,
@@ -521,110 +599,13 @@ def parse_with_config(parser: argparse.ArgumentParser, argv=None):
     return args
 
 
-async def run_async(args, *, env_factory=None, validation_runner=None) -> None:
-    """Drive one full training run from a parsed/constructed ``args`` object.
+def build_template_fn(args, tokenizer):
+    """Resolve ``--template`` / ``--reasoning`` into the run's prompt template.
 
-    This is the programmatic entry point: build ``args`` via
-    ``parse_with_config(build_parser(...))`` (or construct any object with
-    the same attributes), override fields, and ``await run_async(args)`` from
-    async code (a notebook cell, an ``asyncio.gather`` sweep). Synchronous
-    scripts use :func:`run`, which is ``asyncio.run(run_async(...))``.
-
-    Optional seams (``None`` selects the flag-driven default):
-
-    - ``env_factory``: a zero-arg callable returning a fresh ``Env`` --
-      bypasses the ``--env_type`` registry lookup entirely.
-    - ``validation_runner``: any object with ``async run_validation(step,
-      sampling_client, tokenizer, template_fn, args, backend) -> dict``
-      (see :class:`~.validation.ValidationRunner`); its metrics merge into
-      each validation step's record.
-
-    The concrete clients are created by the service backend via
-    ``make_backend(...)``, which opens the SageMaker Training Session and
-    fetches the tokenizer from the training client.
+    Returns ``template_fn(observation, tools=None) -> str | list[int]``; pass the
+    result through ``encode_prompt``. Shared by the training run and offline
+    checkpoint evaluation so both render prompts identically.
     """
-    # Console logging through the shared console (service/console.py): log
-    # records, the run banner, metric rows, and validation examples all share
-    # one stdout stream, so output stays ordered even when redirected to a
-    # file. {run_folder}/training.log additionally gets every log record via
-    # setup_file_logging. No-op when the caller already configured logging.
-    setup_console_logging()
-
-    # --- Run logging -----------------------------------------------------
-    # RunLog owns the run folder, config.json, training.log, metrics.jsonl,
-    # and: when --mlflow_tracking_uri is set, the MLflow run lifecycle
-    # (params at start, artifacts + FINISHED/FAILED status at close). MLflow
-    # publishing is best-effort and can never fail the training run; a
-    # malformed App ARN, however, errors out right here, before any session
-    # exists.
-    runlog = RunLog.open(
-        args.run_name, config=vars(args),
-        output_dir=args.output_dir, file_logging=True,
-    )
-    run_folder = runlog.run_folder
-    metrics_path = runlog.metrics_path
-    # Attach to args so downstream code (the training loops) can access them.
-    # The loops publish through the raw publisher (MetricsLogger, baseline
-    # validation, rollout traces); it is None when publishing is off.
-    attach_run_artifacts(
-        args,
-        run_folder=run_folder,
-        metrics_path=metrics_path,
-        mlflow=runlog.publisher,
-    )
-
-    print_run_banner("RL training run", {
-        "run_name": args.run_name,
-        "model": args.base_model,
-        "env_type": args.env_type,
-        "dataset_path": cfg(args, "dataset_path") or "builtin",
-        "loss": args.loss,
-        "max_steps": args.max_steps,
-        "batch_size": args.batch_size,
-        "responses_per_prompt": args.responses_per_prompt,
-        "learning_rate": args.learning_rate,
-        "run_folder": run_folder,
-    })
-
-    # --- Backend -------------------------------------------------------
-    # Construct the backend. This opens the SageMaker training session and fetches the tokenizer from the training client. The heavy SDK is imported lazily inside the backend's create(), so `--help` and pure imports never require sagemaker.
-    # Session creation blocks for minutes; keep it off the event loop so
-    # concurrent run_async calls (e.g. a gather'd sweep) don't serialize.
-    backend = await asyncio.to_thread(make_backend, args.backend, args)
-    tokenizer = backend.tokenizer
-
-    # Durable checkpoints (periodic on --save_every, final at the end), all
-    # recorded in {run_folder}/checkpoints.jsonl. Distinct from the backend's
-    # sampler-refresh saves, which are policy-serving snapshots on the
-    # --refresh_every cadence and are deliberately not recorded. save_every
-    # defaults to max_steps, which never fires mid-run: final-save-only.
-    # The backend's session-liveness watchdog guards checkpoint waits too: a
-    # session that dies mid-save (including the final save) must fail loudly
-    # rather than hang. Backends without one (mocks) pass None = unguarded.
-    _watchdog = getattr(backend, "watchdog", None)
-    checkpoint_manager = checkpoint_utils.CheckpointManager(
-        backend.training_client,
-        backend.service_client,
-        run_folder,
-        watchdog=_watchdog,
-        save_every=args.save_every,
-        # Crash recovery: state-only background saves that self-prune (each
-        # deletes the previous rolling package). Before this default, a run
-        # with the default --save_every (final-only) that died mid-run lost
-        # all progress.
-        rolling_save_every=cfg(args, "rolling_save_every"),
-    )
-
-    # --- Dataset ---------------------------------------------------------
-    dataset = load_dataset(args.dataset_path, args.max_prompts)
-
-    # --- Template resolution --------------------------------------------
-    # Most templates are unary `(observation: str) -> str`. Two exceptions need the tokenizer baked in so the call sites stay tokenizer-agnostic:
-    #   - `auto` may resolve to `apply_gemma` or `apply_hf` (their special tokens can't round-trip through `tokenizer.encode`).
-    #   - explicit `--template gemma` / `--template hf` always emit tokens.
-    # In all cases the `apply_*` may return either `str` (text to encode at the call site) or `list[int]` (already-tokenized prompt). Downstream call sites pass the result through `encode_prompt(result, tokenizer)` which handles both shapes.
-    #
-    # `--reasoning` threads into whichever path supports it; non-thinking templates silently ignore it. `--template hf` forces the model-shipped jinja regardless of model family: useful for running gpt-oss with its canonical ChatGPT+date framing or for trying gemma without the cookbook's hand-rolled fallback.
     _reasoning = args.reasoning
     if args.template == "auto":
         _auto_base_model = args.base_model
@@ -664,6 +645,88 @@ async def run_async(args, *, env_factory=None, validation_runner=None) -> None:
                     "multi-turn code RL needs a tool-aware template"
                 )
             return _plain_fn(observation)
+    return template_fn
+
+
+async def run_async(
+    args, *, env_factory=None, validation_runner=None, advantage_fn_factory=None,
+) -> None:
+    """Drive one full training run from a parsed/constructed ``args`` object.
+
+    This is the programmatic entry point: build ``args`` via
+    ``parse_with_config(build_parser(...))`` (or construct any object with
+    the same attributes), override fields, and ``await run_async(args)`` from
+    async code (a notebook cell, an ``asyncio.gather`` sweep). Synchronous
+    scripts use :func:`run`, which is ``asyncio.run(run_async(...))``.
+
+    Optional seams (``None`` selects the flag-driven default):
+
+    - ``env_factory``: a zero-arg callable returning a fresh ``Env`` --
+      bypasses the ``--env_type`` registry lookup entirely.
+    - ``validation_runner``: any object with ``async run_validation(step,
+      sampling_client, tokenizer, template_fn, args, backend) -> dict``
+      (see :class:`~.validation.ValidationRunner`); its metrics merge into
+      each validation step's record.
+    - ``advantage_fn_factory``: ``async (args=, backend=, tokenizer=,
+      template_fn=) -> advantage_fn`` replacing the grouped GRPO advantage
+      stage (see "Pluggable advantage function" in ``loops.py``). Called once
+      the session is open; if the returned object has ``close()``, it is
+      called at teardown (on-policy distillation uses this to stop a teacher
+      session).
+
+    The concrete clients are created by the ``--backend`` via
+    ``make_backend(...)``: the service backend opens a SageMaker Training
+    Session and fetches the tokenizer from the training client.
+    """
+    # Console logging through the shared console (service/console.py): log
+    # records, the run banner, metric rows, and validation examples all share
+    # one stdout stream, so output stays ordered even when redirected to a
+    # file. {run_folder}/training.log additionally gets every log record via
+    # setup_file_logging. No-op when the caller already configured logging.
+    setup_console_logging()
+
+    # --- Run logging -----------------------------------------------------
+    # RunLog owns the run folder, config.json, training.log, metrics.jsonl,
+    # and: when --mlflow_tracking_uri is set, the MLflow run lifecycle
+    # (params at start, artifacts + FINISHED/FAILED status at close). MLflow
+    # publishing is best-effort and can never fail the training run; a
+    # malformed App ARN, however, errors out right here, before any session
+    # exists.
+    runlog = RunLog.open(
+        args.run_name, config=vars(args),
+        output_dir=args.output_dir, file_logging=True,
+    )
+    run_folder = runlog.run_folder
+    metrics_path = runlog.metrics_path
+    # Attach to args so downstream code (the training loops) can access them.
+    # The loops publish through the raw publisher (MetricsLogger, baseline
+    # validation, rollout traces); it is None when publishing is off.
+    attach_run_artifacts(
+        args,
+        run_folder=run_folder,
+        metrics_path=metrics_path,
+        mlflow=runlog.publisher,
+    )
+
+    print_run_banner("RL training run", {
+        "run_name": args.run_name,
+        "backend": cfg(args, "backend"),
+        "model": args.base_model,
+        "env_type": args.env_type,
+        "dataset_path": cfg(args, "dataset_path") or "builtin",
+        "loss": args.loss,
+        "max_steps": args.max_steps,
+        "batch_size": args.batch_size,
+        "responses_per_prompt": args.responses_per_prompt,
+        "learning_rate": args.learning_rate,
+        "run_folder": run_folder,
+    })
+
+    # Datasets and the env factory load BEFORE the session opens: large task
+    # sets (CodeContests+ reads ~20 GB from the Hub) would otherwise download
+    # while a billed session sits idle, and a load failure would leave it running.
+    # --- Dataset ---------------------------------------------------------
+    dataset = load_dataset(args.dataset_path, args.max_prompts)
 
     # --- Env factory -----------------------------------------------------
     # Env selection goes through the registry: the training loop never imports concrete env classes directly. Each concurrent rollout gets its own fresh env instance (envs are stateful) because the returned factory is zero-arg and constructs a new env per call.
@@ -677,6 +740,59 @@ async def run_async(args, *, env_factory=None, validation_runner=None) -> None:
     # The code_rl factory replaces the shared dataset with the DeepCoder tasks so the central sampler / next_batch iterates code tasks. For GSM8K the factory leaves it untouched, so this is a no-op there.
     dataset = shared_dataset(args)
 
+    # --- Validation set ----------------------------------------------------
+    # Built here, before the session opens, for the same reason as the
+    # datasets above: loading (e.g. thousands of code problems with their
+    # tests) must not happen while a billed session sits idle.
+    if validation_runner is None:
+        val_dataset = _build_val_dataset(args)
+        if val_dataset is not None:
+            validation_runner = ValidationRunner(
+                val_dataset, args.val_examples, run_folder, args.env_type,
+                env_factory=env_factory,
+            )
+
+    # --- Backend -------------------------------------------------------
+    # Construct the backend. This opens the SageMaker training session and
+    # fetches the tokenizer from the training client. The SDK is imported
+    # lazily inside the backend's create(), so `--help` and pure imports never
+    # require sagemaker.
+    # Session creation blocks for minutes; keep it off the event loop so
+    # concurrent run_async calls (e.g. a gather'd sweep) don't serialize.
+    backend = await asyncio.to_thread(make_backend, args.backend, args)
+    tokenizer = backend.tokenizer
+
+    # Durable checkpoints (periodic on --save_every, final at the end), all
+    # recorded in {run_folder}/checkpoints.jsonl. Distinct from the backend's
+    # sampler-refresh saves, which are policy-serving snapshots on the
+    # --refresh_every cadence and are deliberately not recorded. save_every
+    # defaults to max_steps, which never fires mid-run: final-save-only.
+    # The backend's session-liveness watchdog guards checkpoint waits too: a
+    # session that dies mid-save (including the final save) must fail loudly
+    # rather than hang. Backends without one (mocks) pass None = unguarded.
+    _watchdog = getattr(backend, "watchdog", None)
+    checkpoint_manager = checkpoint_utils.CheckpointManager(
+        backend.training_client,
+        backend.service_client,
+        run_folder,
+        watchdog=_watchdog,
+        save_every=args.save_every,
+        # Crash recovery: state-only background saves that self-prune (each
+        # deletes the previous rolling package). Before this default, a run
+        # with the default --save_every (final-only) that died mid-run lost
+        # all progress.
+        rolling_save_every=cfg(args, "rolling_save_every"),
+    )
+
+    # --- Template resolution --------------------------------------------
+    # Most templates are unary `(observation: str) -> str`. Two exceptions need the tokenizer baked in so the call sites stay tokenizer-agnostic:
+    #   - `auto` may resolve to `apply_gemma` or `apply_hf` (their special tokens can't round-trip through `tokenizer.encode`).
+    #   - explicit `--template gemma` / `--template hf` always emit tokens.
+    # In all cases the `apply_*` may return either `str` (text to encode at the call site) or `list[int]` (already-tokenized prompt). Downstream call sites pass the result through `encode_prompt(result, tokenizer)` which handles both shapes.
+    #
+    # `--reasoning` threads into whichever path supports it; non-thinking templates silently ignore it. `--template hf` forces the model-shipped jinja regardless of model family: useful for running gpt-oss with its canonical ChatGPT+date framing or for trying gemma without the cookbook's hand-rolled fallback.
+    template_fn = build_template_fn(args, tokenizer)
+
     # --- Drive the training loop ----------------------------------------
     # --max_steps_off_policy > 0 selects the overlapped off-by-k loop
     # (run_training_async); 0 (default) keeps the strict serial run_training so
@@ -688,8 +804,14 @@ async def run_async(args, *, env_factory=None, validation_runner=None) -> None:
     )
     _mlflow_status = "FAILED"
     guard = budget_guard(args, backend)
+    advantage_fn = None
     try:
         try:
+            if advantage_fn_factory is not None:
+                advantage_fn = await advantage_fn_factory(
+                    args=args, backend=backend, tokenizer=tokenizer,
+                    template_fn=template_fn,
+                )
             last_step = await _loop_fn(
                 args,
                 backend,
@@ -700,6 +822,7 @@ async def run_async(args, *, env_factory=None, validation_runner=None) -> None:
                 validation_runner=validation_runner,
                 checkpoint_manager=checkpoint_manager,
                 budget_guard=guard,
+                advantage_fn=advantage_fn,
             )
         except BudgetExceededError as e:
             # The guard saved a checkpoint and stopped the session; the finally block closes the rest.
@@ -764,13 +887,23 @@ async def run_async(args, *, env_factory=None, validation_runner=None) -> None:
         # Ctrl-C means "stop cleanly", two means "I accept the leak").
         if guard is not None:
             guard.stop()
+        # The advantage function may own billed resources too (a teacher
+        # session), so it is closed first, synchronously, for the same reason.
+        _close_advantage_fn = getattr(advantage_fn, "close", None)
+        if _close_advantage_fn is not None:
+            try:
+                _close_advantage_fn()
+            except Exception as exc:  # best-effort; the student still stops
+                logging.getLogger(__name__).warning(
+                    "advantage_fn.close() failed: %r", exc)
         backend.close()
         # Uploads run-folder artifacts (metrics/config/validation/trajectories
         # jsonl) and closes the MLflow run with the right status.
         runlog.close(_mlflow_status)
 
 
-def run(args, *, env_factory=None, validation_runner=None) -> None:
+def run(args, *, env_factory=None, validation_runner=None,
+        advantage_fn_factory=None) -> None:
     """Synchronous wrapper around :func:`run_async` for scripts and the CLI.
 
     Raises a self-explanatory error when called from async code (e.g. a
@@ -788,6 +921,7 @@ def run(args, *, env_factory=None, validation_runner=None) -> None:
         )
     asyncio.run(run_async(
         args, env_factory=env_factory, validation_runner=validation_runner,
+        advantage_fn_factory=advantage_fn_factory,
     ))
 
 

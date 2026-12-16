@@ -111,6 +111,119 @@ def compute_learning_rate(step: int, base_lr: float, warmup_steps: int) -> float
     return _learning_rate(base_lr, step, warmup_steps=warmup_steps)
 
 
+def _datums_for(backend, args, episodes, transitions):
+    """Training datums for one step: one per episode when merging, else one per transition.
+
+    With ``--merge_turns`` a multi-turn episode becomes a single sequence (see
+    ``backends.base.rl_datum_fields_merged``) rather than one sequence per turn. Turn *n*'s
+    observation contains turns 1..n-1 as a prefix, so per-turn datums re-run forward and backward
+    over every earlier prefix: prompt compute grows with the square of the episode length while
+    the loss still lands only on action tokens. ``episodes`` is the grouped view the loop already
+    keeps alongside the flat one. Without the flag the flat ``transitions`` path is used
+    unchanged, so single-turn behaviour is bit-identical.
+    """
+    if not cfg(args, "merge_turns"):
+        return [backend.build_datum(t, temperature=args.temperature) for t in transitions]
+    max_len = cfg(args, "max_trajectory_tokens") or 131072
+    datums = []
+    for episode in episodes:
+        if episode:
+            datums.extend(backend.build_datums_for_episode(
+                episode, temperature=args.temperature, max_sequence_length=max_len))
+    return datums
+
+
+# === Pluggable advantage function ===
+#
+# Grouped-mode advantages default to GRPO (``compute_grouped_advantages``). A
+# caller can replace that stage with ``advantage_fn``, an async callable
+#
+#     await advantage_fn(groups, *, step, sampling_client) -> list[Transition]
+#
+# that receives one or more completed K-episode groups and returns their
+# transitions with ``advantage`` populated (a scalar, or a per-token list
+# aligned with ``act_tokens``). ``sampling_client`` is the client the groups
+# were sampled from. On-policy distillation uses this seam to score each
+# rollout under a teacher (``training_sessions_cookbook.distill``). If the
+# object also has ``pop_step_metrics() -> dict``, the loop merges those into
+# the step's metrics record. It is called per group when forward_backward is
+# streamed, so it must not normalize across groups.
+
+
+async def _grouped_advantages(advantage_fn, groups, *, step, sampling_client):
+    if advantage_fn is None:
+        return compute_grouped_advantages(groups)
+    return await advantage_fn(groups, step=step, sampling_client=sampling_client)
+
+
+def _advantage_fn_metrics(advantage_fn) -> dict:
+    pop = getattr(advantage_fn, "pop_step_metrics", None)
+    return dict(pop() or {}) if pop is not None else {}
+
+
+def _datum_bytes(datum) -> int:
+    """A datum's serialized size, measured rather than estimated.
+
+    Measured, because the per-value constant such an estimate needs is exactly
+    what goes wrong at scale: the values are JSON numbers, and a full-precision
+    float costs ~21 bytes against an integer token's ~8, so any single constant
+    is wrong by ~2x for one of them. Costs ~0.8 ms per 1k positions -- under 2 s
+    on a 2.4M-position step, against step times in the 20-minute range.
+    """
+    try:
+        return len(json.dumps(datum))
+    except (TypeError, ValueError):
+        # Not JSON-serializable (a custom backend's datum object): fall back to
+        # the per-position count so the caller still gets a monotonic size.
+        lfi = (datum or {}).get("lossFnInputs") or {}
+        target = (lfi.get("target_tokens") or {}).get("data") or ()
+        return len(target) * 64
+
+
+def _split_by_byte_budget(datums, budget: int):
+    """Yield sub-lists of ``datums`` whose serialized size stays under ``budget``.
+
+    The service rejects one ``ExecuteTrainingOperation`` whose DatumList
+    serializes above 11 MB, and nothing upstream of here keeps a sub-batch under
+    it. ``--fb_stream_chunks N`` splits by group *count*
+    (``ceil(groups / N)`` groups per submission) regardless of how big those
+    groups are, so a sub-batch has no bounded byte size: responses lengthen as RL
+    trains, and one that fits at step 1 overflows later.
+
+    The SDK does chunk a submission it considers oversized
+    (``_utils.chunk_datum_list``), but against ``_estimate_datum_bytes``, which
+    charges a flat 10 bytes per value. RL datums carry two full-precision float
+    arrays per position (logprobs, advantages) at ~21 bytes each, so that
+    estimate runs ~1.25x low: with ``MAX_CHUNK_BYTES = 10_000_000`` the SDK will
+    pass a chunk whose real size is ~12.5 MB, above the service's limit.
+    Measured on the service (2026-12-13): ``response_tokens_p50`` climbed 4,658 -> 8,555
+    over eleven steps and the run died with ``ValidationException: DatumList
+    serialized size 11.19MB exceeds the maximum allowed 11MB per request``.
+    Budgeting on the real size here keeps every submission inside the limit
+    whatever the SDK's estimator does, and small enough that it does not re-chunk.
+
+    Splitting is invisible to the gradient: consecutive forward_backward ops
+    accumulate, so K requests over the same datums sum to exactly what one
+    request would have produced. A single datum above the budget is sent alone
+    rather than dropped or looped on -- one episode at the 65,536-token cap is
+    ~4 MB, inside the ceiling, so the per-datum floor cannot itself breach it.
+    """
+    if budget <= 0:
+        yield list(datums)
+        return
+    batch: list = []
+    total = 0
+    for datum in datums:
+        n = _datum_bytes(datum)
+        if batch and total + n > budget:
+            yield batch
+            batch, total = [], 0
+        batch.append(datum)
+        total += n
+    if batch:
+        yield batch
+
+
 # === Sampler refresh (lives in the backend) ===
 #
 class _FbStreamer:
@@ -126,41 +239,124 @@ class _FbStreamer:
     everything once via ``backend.finish_train_step`` - the on-policy barrier.
     """
 
-    def __init__(self, backend, args, n_groups: int, chunks: int):
+    def __init__(self, backend, args, n_groups: int, chunks: int, *,
+                 advantage_fn=None, step: int = 0, sampling_client=None):
         self._backend = backend
         self._args = args
+        self._advantage_fn = advantage_fn
+        self._step = step
+        self._sampling_client = sampling_client
         self._chunk_groups = max(1, -(-n_groups // max(1, chunks)))
+        # Upper bound on ONE request, independent of the group count above: the
+        # count sets how often we submit, this sets how much a submission may
+        # carry (see _split_by_byte_budget).
+        self._max_request_bytes = int(cfg(args, "max_fb_request_bytes") or 0)
         self._pending: list = []
+        # Episode boundaries for --merge_turns: a merged datum spans a whole episode, so the
+        # flat transition list alone cannot be regrouped afterwards.
+        self._pending_episodes: list = []
         self._groups_since_submit = 0
         self.fb_ops: list = []
         self.transitions: list = []
+        # --advantage_concurrency N > 0: run up to N groups' advantage stage
+        # (OPD: teacher compute_logprobs) at once instead of one at a time.
+        # The collector awaits on_group serially, so with N = 0 only ONE
+        # teacher request is ever in flight; with N > 0 on_group just spawns a
+        # task and returns, and the bookkeeping + fb submission that follow
+        # run under a lock. The teacher's own --teacher_max_concurrency still
+        # caps in-flight scoring requests. The first group of a step is always
+        # scored inline, so per-step advantage_fn setup (teacher.update, the
+        # step-0 logprob check) finishes before concurrent calls begin.
+        self._adv_concurrency = int(cfg(args, "advantage_concurrency") or 0)
+        self._adv_sem = asyncio.Semaphore(max(1, self._adv_concurrency))
+        self._lock = asyncio.Lock()
+        self._tasks: list = []
+        self._first_done = False
+        self._inflight = 0
+        # Timing: advantage_seconds = sum of per-group advantage latency (with
+        # concurrency these overlap, so it can exceed wall time);
+        # advantage_inflight_max = most groups being scored at once.
+        self.advantage_seconds = 0.0
+        self.submit_seconds = 0.0
+        self.advantage_inflight_max = 0
 
     async def on_group(self, group) -> None:
-        transitions = compute_grouped_advantages([group])
-        self.transitions.extend(transitions)
-        self._pending.extend(transitions)
-        self._groups_since_submit += 1
-        if self._groups_since_submit >= self._chunk_groups:
-            await self._submit()
+        if self._adv_concurrency <= 0 or not self._first_done:
+            self._first_done = True
+            await self._score_and_queue(group)
+            return
+        self._tasks.append(asyncio.create_task(self._score_and_queue(group)))
+
+    async def _score_and_queue(self, group) -> None:
+        async with self._adv_sem:
+            self._inflight += 1
+            self.advantage_inflight_max = max(self.advantage_inflight_max, self._inflight)
+            t0 = time.time()
+            try:
+                transitions = await _grouped_advantages(
+                    self._advantage_fn, [group],
+                    step=self._step, sampling_client=self._sampling_client,
+                )
+            finally:
+                self.advantage_seconds += time.time() - t0
+                self._inflight -= 1
+        async with self._lock:
+            self.transitions.extend(transitions)
+            self._pending.extend(transitions)
+            self._pending_episodes.extend(ep for ep in group if ep)
+            self._groups_since_submit += 1
+            if self._groups_since_submit >= self._chunk_groups:
+                await self._submit()
+
+    async def _drain(self) -> None:
+        """Wait for every spawned advantage task; on failure cancel the rest."""
+        try:
+            await asyncio.gather(*self._tasks)
+        except BaseException:
+            for t in self._tasks:
+                if not t.done():
+                    t.cancel()
+            raise
+        finally:
+            self._tasks = []
 
     async def _submit(self) -> None:
+        t0 = time.time()
+        try:
+            await self._submit_pending()
+        finally:
+            self.submit_seconds += time.time() - t0
+
+    async def _submit_pending(self) -> None:
         self._groups_since_submit = 0
         if not self._pending:
             return  # every episode in the accumulated groups failed/was empty
-        datums = [
-            self._backend.build_datum(t, temperature=self._args.temperature)
-            for t in self._pending
-        ]
+        datums = _datums_for(self._backend, self._args, self._pending_episodes, self._pending)
         self._pending = []
-        self.fb_ops.append(
-            await self._backend.submit_forward_backward(
-                datums, loss_name=self._args.loss
+        self._pending_episodes = []
+        requests = list(_split_by_byte_budget(datums, self._max_request_bytes))
+        if len(requests) > 1:
+            logging.getLogger(__name__).info(
+                "fb sub-batch of %d datums (%.1f MB) split into %d requests to stay "
+                "under the service's 11 MB DatumList limit",
+                len(datums), sum(_datum_bytes(d) for d in datums) / 1e6, len(requests))
+        for request in requests:
+            self.fb_ops.append(
+                await self._backend.submit_forward_backward(
+                    request, loss_name=self._args.loss
+                )
             )
-        )
 
     async def flush(self) -> None:
-        """Submit whatever remains (the last, possibly short, sub-batch)."""
-        await self._submit()
+        """Finish outstanding advantage tasks, then submit the remainder."""
+        await self._drain()
+        async with self._lock:
+            await self._submit()
+
+    def cancel(self) -> None:
+        for t in self._tasks:
+            if not t.done():
+                t.cancel()
 
 
 # The "save weights then (re)bind a sampling client" logic is backend-specific: ServiceBackend saves a non-merged checkpoint that auto-binds the sample path and reuses a *single* SamplingClient (see `backends/service.py`). The loop calls `backend.refresh_sampler(step)` and gets back the sampling client to roll out against, staying ignorant of the mechanism.
@@ -201,6 +397,7 @@ async def run_training(
     validation_runner=None,
     checkpoint_manager=None,
     budget_guard=None,
+    advantage_fn=None,
 ) -> int:
     """Drive the per-step RL training loop against the backend.
 
@@ -213,7 +410,13 @@ async def run_training(
         tokenizer: Tokenizer obtained from the backend's training client; consumed by `rollout_one` for `.encode` / `.decode`.
         env_factory: Zero-arg callable returning a fresh `GSM8KMultiTurnEnv`. One env is constructed per concurrent rollout because the env is stateful.
         template_fn: Unary `(observation: str) -> str` template function; `main()` resolves `--template` against `TEMPLATE_FACTORY` and binds `apply_auto` against `args.base_model` before passing it through.
+        advantage_fn: Optional replacement for the grouped GRPO advantage stage (see "Pluggable advantage function" above). Requires `--advantage_mode grouped`.
     """
+    if advantage_fn is not None and args.advantage_mode != "grouped":
+        raise SystemExit(
+            "a custom advantage_fn requires --advantage_mode grouped "
+            "(it replaces the grouped advantage stage)"
+        )
     # Enlarge the event loop's default thread pool so blocking
     # `sampling_client.sample()` calls (dispatched via `asyncio.to_thread`) can
     # actually run `--num_rollout_workers`-wide. The implicit default executor
@@ -267,6 +470,7 @@ async def run_training(
                 args.val_examples,
                 run_folder,
                 args.env_type,
+                env_factory=env_factory,
             )
 
     # Persistent dataset cursor. `next_batch` reads/advances state on this object so batches are sequential and round-robin across `--epochs`.
@@ -330,7 +534,11 @@ async def run_training(
         _stream_n = 0 if pilot_samples else int(cfg(args, "fb_stream_chunks") or 0)
         if _stream_n > 0 and args.advantage_mode == "grouped":
             if hasattr(backend, "submit_forward_backward") and hasattr(backend, "finish_train_step"):
-                fb_streamer = _FbStreamer(backend, args, len(prompts), _stream_n)
+                fb_streamer = _FbStreamer(
+                    backend, args, len(prompts), _stream_n,
+                    advantage_fn=advantage_fn, step=step,
+                    sampling_client=sampling_client,
+                )
             elif step == 0:
                 logging.getLogger(__name__).warning(
                     "--fb_stream_chunks=%d ignored: backend %s has no streaming "
@@ -343,20 +551,30 @@ async def run_training(
                 "grouped (monte_carlo/rebn normalizes across the whole batch).",
                 _stream_n)
 
+        decode_end = None
+        advantage_seconds = None
         if args.advantage_mode == "grouped":
             if fb_streamer is not None:
-                groups = await collect_grouped_batch_streamed_async(
-                    prompts,
-                    K=args.responses_per_prompt,
-                    sampling_client=sampling_client,
-                    args=args,
-                    tokenizer=tokenizer,
-                    env_factory=env_factory,
-                    template_fn=template_fn,
-                    backend=backend,
-                    on_group_complete=fb_streamer.on_group,
-                )
+                finish_times: list = []
+                try:
+                    groups = await collect_grouped_batch_streamed_async(
+                        prompts,
+                        K=args.responses_per_prompt,
+                        sampling_client=sampling_client,
+                        args=args,
+                        tokenizer=tokenizer,
+                        env_factory=env_factory,
+                        template_fn=template_fn,
+                        backend=backend,
+                        on_group_complete=fb_streamer.on_group,
+                        finish_times=finish_times,
+                    )
+                except BaseException:
+                    fb_streamer.cancel()  # don't leak spawned advantage tasks
+                    raise
                 await fb_streamer.flush()
+                decode_end = max(finish_times) if finish_times else None
+                advantage_seconds = fb_streamer.advantage_seconds
                 episodes = [episode for group in groups for episode in group]
                 # Advantages were already computed per group at completion
                 # (bitwise-identical to the batch computation); rebuild the
@@ -374,7 +592,11 @@ async def run_training(
                     backend=backend,
                 )
                 episodes = [episode for group in groups for episode in group]
-                transitions = compute_grouped_advantages(groups)
+                decode_end = time.time()
+                transitions = await _grouped_advantages(
+                    advantage_fn, groups, step=step, sampling_client=sampling_client,
+                )
+                advantage_seconds = time.time() - decode_end
         else:  # monte_carlo
             episodes = await collect_batch_async(
                 prompts,
@@ -392,6 +614,18 @@ async def run_training(
             )
         sample_end = time.time()
         sample_seconds = sample_end - step_start
+        # Split of sample_seconds: decode = step start -> last group finished
+        # decoding; after_decode = the rest (callback backlog: advantage stage /
+        # teacher scoring and fb submission still running after decode ended).
+        sample_split = {}
+        if decode_end is not None:
+            sample_split["time/decode_seconds"] = decode_end - step_start
+            sample_split["time/after_decode_seconds"] = sample_end - decode_end
+        if advantage_seconds is not None:
+            sample_split["time/advantage_seconds"] = advantage_seconds
+        if fb_streamer is not None:
+            sample_split["time/fb_submit_seconds"] = fb_streamer.submit_seconds
+            sample_split["time/advantage_inflight_max"] = fb_streamer.advantage_inflight_max
 
         if pilot_samples:
             # Pilot: the rollouts above are the pilot. Project the run from them and stop before any training op.
@@ -437,10 +671,7 @@ async def run_training(
                 eps=adam_epsilon,
             )
         else:
-            datums = [
-                backend.build_datum(t, temperature=args.temperature)
-                for t in transitions
-            ]
+            datums = _datums_for(backend, args, episodes, transitions)
             fb_result = await backend.train_step(
                 datums,
                 loss_name=args.loss,
@@ -473,7 +704,8 @@ async def run_training(
                 backend,
             )
 
-        # 8. Log metrics via MetricsLogger. MetricsLogger computes all rollout stats, namespaces training metrics under train/, records timing, and appends a JSONL line. Validation metrics (when present) are merged into the same record.
+        # 8. Log metrics via MetricsLogger. MetricsLogger computes all rollout stats, namespaces training metrics under train/, records timing, and appends a JSONL line. Validation metrics (when present) and the advantage function's own metrics (distillation) are merged into the same record.
+        extra_metrics = {**(val_metrics or {}), **_advantage_fn_metrics(advantage_fn), **sample_split}
         metrics_record = metrics_logger.log_step(
             step=step,
             episodes=episodes,
@@ -484,7 +716,7 @@ async def run_training(
             step_total_seconds=step_total_seconds,
             effective_lr=effective_lr,
             kl_coef=getattr(args, 'kl_coef', 0.0),
-            extra_metrics=val_metrics,
+            extra_metrics=extra_metrics or None,
         )
 
         # 9. Console reporting: the compact row is the every-step heartbeat;
@@ -528,6 +760,7 @@ async def run_training_async(
     validation_runner=None,
     checkpoint_manager=None,
     budget_guard=None,
+    advantage_fn=None,
 ) -> int:
     """Off-by-K (overlapped, bounded-staleness) RL training loop.
 
@@ -601,6 +834,7 @@ async def run_training_async(
             run_folder = run_artifacts(args).run_folder or os.path.dirname(metrics_path)
             validation_runner = ValidationRunner(
                 val_dataset, args.val_examples, run_folder, args.env_type,
+                env_factory=env_factory,
             )
 
     epoch_iter = make_epoch_iter(dataset, args.epochs, args.drop_last)
@@ -802,7 +1036,13 @@ async def run_training_async(
             step = state.step
             groups = [wg.episodes for wg in batch]
             episodes = [ep for group in groups for ep in group]
-            transitions = compute_grouped_advantages(groups)
+            # The batch's groups may span several sampler versions; a teacher
+            # scores the tokens as sampled, so the current client is passed
+            # only for lagged self-teachers that snapshot the live policy.
+            transitions = await _grouped_advantages(
+                advantage_fn, groups, step=step,
+                sampling_client=state.sampling_client,
+            )
 
             # Staleness spread across the trained batch.
             staleness_vals = [step - wg.birth_step for wg in batch]
@@ -829,10 +1069,7 @@ async def run_training_async(
             # Rollout capture: trajectories.jsonl and/or MLflow traces (opt-in).
             capture_rollouts(args, step, episodes, tokenizer, metrics_path)
 
-            datums = [
-                backend.build_datum(t, temperature=args.temperature)
-                for t in transitions
-            ]
+            datums = _datums_for(backend, args, episodes, transitions)
 
             train_start = time.time()
             effective_lr = compute_learning_rate(step, args.learning_rate, warmup_steps)
@@ -896,6 +1133,7 @@ async def run_training_async(
             }
             if val_metrics:
                 timing_extras.update(val_metrics)
+            timing_extras.update(_advantage_fn_metrics(advantage_fn))
             metrics_record = metrics_logger.log_step(
                 step=step,
                 episodes=episodes,
