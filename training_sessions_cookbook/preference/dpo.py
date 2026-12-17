@@ -19,7 +19,8 @@ run.
 The reference log-probs come from the trainer itself, before its first update:
 a ``forward`` with ``loss_fn="dpo_sigmoid"`` and ``reference_free=True`` on the
 same packed pairs returns each target token's log-prob
-(:func:`forward_logprob_rows`, :func:`pair_reference`).
+(:func:`~training_sessions_cookbook.service.logprobs.forward_logprob_rows`,
+:func:`pair_reference`).
 
 One malformed pair makes the service refuse the whole request, so the client
 drops pairs it would refuse (:func:`pair_drop_reason`) and checks the reference
@@ -147,60 +148,6 @@ def _finite_number(value: Any) -> bool:
     )
 
 
-def _entry_logprobs(entry: Any) -> list[Any]:
-    """The ``logprobs`` values of one ``loss_fn_outputs`` entry (a list or tensor dict)."""
-    values = entry.get("logprobs") if isinstance(entry, Mapping) else None
-    if values is None:
-        keys = sorted(entry) if isinstance(entry, Mapping) else type(entry).__name__
-        raise RuntimeError(
-            "The reference forward returned no per-token 'logprobs' "
-            f"(loss_fn_outputs entry: {keys}). The recipe needs a service whose "
-            "dpo_sigmoid forward returns them."
-        )
-    if isinstance(values, Mapping):
-        values = values.get("data", [])
-    return list(values)
-
-
-def forward_logprob_rows(
-    loss_fn_outputs: Any, input_lengths: Sequence[int]
-) -> list[list[Any]]:
-    """Split a ``forward`` result's log-probs into one row per datum, in request order.
-
-    The service returns the log-probs as one flat array: for each datum, in the
-    order they were sent, ``len(model_input) + 1`` values, where value ``j`` is
-    the log-prob of ``target_tokens[j]`` and the last value is padding. When
-    the SDK splits a large call into several requests, ``loss_fn_outputs`` has
-    one entry per request, so every entry is joined in order first. Each
-    returned row keeps the first ``len(model_input)`` values.
-
-    Raises ``RuntimeError`` when the total isn't ``sum(len(model_input) + 1)``:
-    the rows then can't be matched to the datums, and guessing would attach one
-    pair's reference to another.
-    """
-    if isinstance(loss_fn_outputs, Mapping):
-        entries = [loss_fn_outputs]
-    else:
-        entries = list(loss_fn_outputs or [])
-    flat: list[Any] = []
-    for entry in entries:
-        flat.extend(_entry_logprobs(entry))
-    need = sum(int(n) + 1 for n in input_lengths)
-    if len(flat) != need:
-        raise RuntimeError(
-            f"The reference forward returned {len(flat)} log-probs for {len(input_lengths)} "
-            f"datums that need {need} (len(model_input) + 1 each, in request order). "
-            "The recipe needs a service whose forward returns one row per datum, in the "
-            "order sent."
-        )
-    rows: list[list[Any]] = []
-    offset = 0
-    for n in input_lengths:
-        rows.append(flat[offset:offset + int(n)])
-        offset += int(n) + 1
-    return rows
-
-
 def _side_reference(values: Sequence[Any], weights: Sequence[float]) -> list[float] | None:
     """A side's reference values from its first trained position on, or ``None``.
 
@@ -232,7 +179,8 @@ def pair_reference(
 ) -> tuple[list[float], list[float]] | None:
     """Each side's reference values for one packed pair, from its forward row.
 
-    ``row`` is one entry of :func:`forward_logprob_rows`: one value per target
+    ``row`` is one entry of
+    :func:`~training_sessions_cookbook.service.logprobs.forward_logprob_rows`: one value per target
     of the packed pair, chosen side first. Returns ``(chosen, rejected)``, each
     holding the values from that side's first trained position on (the prompt
     before it is sent as 0.0, see :func:`expand_reference`), or ``None`` when
@@ -383,23 +331,30 @@ def initial_loss_gap(loss: float) -> float:
     return abs(float(loss) - LN2)
 
 
-def check_initial_loss(loss: float, tolerance: float) -> str | None:
-    """A message when step 0's loss is more than ``tolerance`` from ln 2, else ``None``.
+def check_initial_loss(
+    loss: float,
+    tolerance: float,
+    *,
+    what: str = f"Step-0 check: {LOSS_METRIC}",
+    flag: str = "--initial_loss_tolerance",
+) -> str | None:
+    """A message when a loss before the first update is more than ``tolerance`` from ln 2, else ``None``.
 
-    At step 0 the policy equals the reference, so each pair's margin is 0 and
-    its loss is ``-(1 - s) log sigmoid(0) - s log sigmoid(0) = ln 2`` for any
-    label smoothing ``s``. The reference comes from the same trainer, so the gap
-    is numerical noise only; ``tolerance`` allows for it. A larger gap means the
-    reference rows were matched to the wrong pairs, or don't come from the
-    starting weights.
+    Before the first update the policy equals the reference, so each pair's
+    margin is 0 and its loss is ``-(1 - s) log sigmoid(0) - s log sigmoid(0) =
+    ln 2`` for any label smoothing ``s``. The reference comes from the same
+    trainer, so the gap is numerical noise only; ``tolerance`` allows for it. A
+    larger gap means the reference rows were matched to the wrong pairs, or
+    don't come from the starting weights. ``what`` and ``flag`` name the loss
+    and its tolerance flag in the message.
     """
     gap = initial_loss_gap(loss)
     if gap <= tolerance:
         return None
     return (
-        f"Step-0 check: {LOSS_METRIC}={loss:.6f} is {gap:.6f} from ln 2 = {LN2:.6f}, more "
-        f"than --initial_loss_tolerance={tolerance}. The policy and the reference "
-        f"disagree at step 0: check the reference model and the chat renderer."
+        f"{what}={loss:.6f} is {gap:.6f} from ln 2 = {LN2:.6f}, more "
+        f"than {flag}={tolerance}. The policy and the reference "
+        f"disagree before the first update: check the reference model and the chat renderer."
     )
 
 

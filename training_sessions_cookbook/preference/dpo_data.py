@@ -154,6 +154,7 @@ def load_pair_rows(
     eval_size: int | None = None,
     eval_ratio: float = 0.1,
     max_rows: int | None = None,
+    revision: str | None = None,
 ) -> list[Mapping]:
     """Load the raw rows of ``split`` ("train", "eval" or "all").
 
@@ -161,6 +162,9 @@ def load_pair_rows(
     ``eval_ratio``. A HuggingFace dataset uses ``train_split`` /
     ``eval_split`` (defaulting to :data:`KNOWN_SPLITS`, then to a ``test``,
     ``validation`` or ``eval`` split, then to carving the train split).
+    ``revision`` pins a HuggingFace dataset to a commit, so its rows (and the
+    reference cache keyed on their tokens) don't change under a hub update;
+    it is ignored for a local file.
     """
     if dataset_path.endswith(".jsonl"):
         rows = list(read_jsonl(dataset_path))
@@ -172,7 +176,7 @@ def load_pair_rows(
         import datasets
 
         known = KNOWN_SPLITS.get(dataset_path, (None, None))
-        ds = datasets.load_dataset(dataset_path)
+        ds = datasets.load_dataset(dataset_path, revision=revision)
         if isinstance(ds, datasets.DatasetDict):
             rows = _pick_hf_split(
                 ds, split, train_split=train_split or known[0],
@@ -183,7 +187,8 @@ def load_pair_rows(
         rows = list(rows)
     if max_rows is not None and split != "eval" and len(rows) > max_rows:
         rows = rows[:max_rows]
-    logger.info("Loaded %d preference rows from %s (split=%s)", len(rows), dataset_path, split)
+    logger.info("Loaded %d preference rows from %s (split=%s%s)", len(rows), dataset_path, split,
+                f", revision={revision}" if revision and not dataset_path.endswith(".jsonl") else "")
     return rows
 
 
@@ -214,7 +219,10 @@ def build_dpo_pairs(
     """Render rows into :class:`DpoPair` objects; return them and the drop counts.
 
     A pair is dropped when its row has no usable pair (``bad_row``), has an
-    empty reply (``empty_reply``), fails to render (``render_error``), when a
+    empty reply (``empty_reply``), has the same chosen and rejected reply
+    (``identical_replies``: its margin is 0 under any policy, so it adds no
+    gradient but would count in ``dpo/num_pairs`` and ``dpo/accuracy``), fails
+    to render (``render_error``), when a
     side (prompt + reply) exceeds ``max_length`` tokens (``side_too_long``), or
     when the service would refuse it (:func:`~.dpo.pair_drop_reason`).
     """
@@ -228,6 +236,9 @@ def build_dpo_pairs(
             continue
         if not chosen.strip() or not rejected.strip():
             dropped["empty_reply"] += 1
+            continue
+        if chosen == rejected:
+            dropped["identical_replies"] += 1
             continue
         try:
             pt, ct, rt = render_pair(prompt, chosen, rejected, tokenizer)
@@ -259,6 +270,7 @@ def build_dpo_batches(
     eval_ratio: float = 0.1,
     max_rows: int | None = None,
     row_token_limit: int | None = None,
+    revision: str | None = None,
 ) -> tuple[list[list[DpoPair]], Counter]:
     """Load, render, filter and batch a preference dataset.
 
@@ -267,7 +279,7 @@ def build_dpo_batches(
     """
     rows = load_pair_rows(
         dataset_path, split, train_split=train_split, eval_split=eval_split,
-        eval_size=eval_size, eval_ratio=eval_ratio, max_rows=max_rows,
+        eval_size=eval_size, eval_ratio=eval_ratio, max_rows=max_rows, revision=revision,
     )
     pairs, dropped = build_dpo_pairs(
         rows, tokenizer, max_length=max_length, row_token_limit=row_token_limit)

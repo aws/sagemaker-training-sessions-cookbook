@@ -34,6 +34,7 @@ import json
 import logging
 import os
 import time
+import zipfile
 from collections import Counter
 from dataclasses import dataclass
 from typing import Any
@@ -48,6 +49,7 @@ from training_sessions_cookbook.service.console import (
     print_run_banner,
     setup_console_logging,
 )
+from training_sessions_cookbook.service.logprobs import forward_logprob_rows
 from training_sessions_cookbook.service.mlflow_log import add_mlflow_args
 from training_sessions_cookbook.service.runlog import RunLog
 from training_sessions_cookbook.service.session_watchdog import NullWatchdog, SessionWatchdog
@@ -59,7 +61,6 @@ from .dpo import (
     dpo_metrics,
     expand_reference,
     expects_ln2_at_start,
-    forward_logprob_rows,
     initial_loss_gap,
     loss_fn_config,
     other_metrics,
@@ -131,6 +132,9 @@ def build_parser() -> argparse.ArgumentParser:
     # Dataset
     parser.add_argument("--dataset_path", type=str, default="HuggingFaceH4/ultrafeedback_binarized",
                         help="HuggingFace dataset, or a local .jsonl with prompt/chosen/rejected.")
+    parser.add_argument("--dataset_revision", type=str, default=None,
+                        help="Commit (or tag) of a HuggingFace dataset to load, so a hub update "
+                             "can't change the rows. Ignored for a local .jsonl.")
     parser.add_argument("--train_split", type=str, default=None)
     parser.add_argument("--eval_split", type=str, default=None)
     parser.add_argument("--batch_size", type=int, default=64, help="Preference pairs per step.")
@@ -160,8 +164,17 @@ def build_parser() -> argparse.ArgumentParser:
                         help="After step 0's update, re-run step 0's batch forward-only and "
                              "check the loss dropped (one extra forward pass).")
     parser.add_argument("--min_first_step_improvement", type=float, default=1e-4)
+    parser.add_argument("--eval_at_start", action=argparse.BooleanOptionalAction, default=True,
+                        help="Run one held-out pass before the first update, as a baseline "
+                             "(the in-loop step-0 eval is then skipped). Only when "
+                             "--eval_every > 0 and there are eval pairs.")
+    parser.add_argument("--initial_eval_loss_tolerance", type=float, default=1e-3,
+                        help="Warn when the baseline's dpo/eval_loss is further than this from "
+                             "ln 2. It reuses the reference pass's eval calls, so the gap "
+                             "should be numerical noise only.")
     parser.add_argument("--strict_checks", action="store_true",
-                        help="Stop the run when a step-0 check fails, instead of warning.")
+                        help="Stop the run when a step-0 or baseline check fails, instead of "
+                             "warning.")
 
     # Training
     parser.add_argument("--learning_rate", type=float, default=5e-6)
@@ -370,6 +383,8 @@ async def prepare_reference(args, training_client, tokenizer, *, sdk, used_batch
 
     ``resuming`` means a checkpoint was loaded, so the trainer has already been
     updated: the cache is then the only source, and its absence stops the run.
+    A new run scores each split, unless the cache already holds that split for
+    the same pairs; the train split is saved as soon as it is scored.
     """
     identity = reference_identity(args, tokenizer)
     cache_path = _reference_cache_path(run_folder)
@@ -385,12 +400,35 @@ async def prepare_reference(args, training_client, tokenizer, *, sdk, used_batch
                     len(train_refs), len(eval_refs))
         return train_refs, eval_refs
 
+    # No update has happened yet, so the trainer is the base model, and a split an
+    # earlier attempt in this folder already scored (same key: same pairs, batches,
+    # model and tokenizer) is reused instead of scored again.
+    reused: dict[str, list[list[PairRef | None]]] = {}
+    for split, key in (("train", train_key), ("eval", eval_key)):
+        try:
+            reused[split] = load_reference_cache(cache_path, split, key)
+        except (ReferenceCacheError, OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
+            # Missing, for other pairs, or unreadable: score this split instead.
+            if os.path.exists(cache_path) and not isinstance(exc, ReferenceCacheError):
+                logger.warning("Ignoring the unreadable reference cache %s: %r", cache_path, exc)
+    if reused:
+        logger.info("Reusing the %s reference log-probs cached in %s by an earlier attempt",
+                    " and ".join(sorted(reused)), cache_path)
+
     logger.info("Scoring the reference on the trainer (the base model) for %d train + %d eval "
-                "batches, before the first update", len(used_batches), len(eval_batches))
-    train_refs = await score_reference(training_client, used_batches, beta=args.beta, sdk=sdk,
-                                       watchdog=watchdog, label="train")
-    eval_refs = await score_reference(training_client, eval_batches, beta=args.beta, sdk=sdk,
-                                      watchdog=watchdog, label="eval")
+                "batches, before the first update",
+                0 if "train" in reused else len(used_batches),
+                0 if "eval" in reused else len(eval_batches))
+    train_refs = reused.get("train")
+    if train_refs is None:
+        train_refs = await score_reference(training_client, used_batches, beta=args.beta, sdk=sdk,
+                                           watchdog=watchdog, label="train")
+        # Saved before the eval pass, so a failed eval call doesn't cost the train pass.
+        save_reference_cache(cache_path, {"train": (train_key, train_refs)})
+    eval_refs = reused.get("eval")
+    if eval_refs is None:
+        eval_refs = await score_reference(training_client, eval_batches, beta=args.beta, sdk=sdk,
+                                          watchdog=watchdog, label="eval")
     save_reference_cache(cache_path, {"train": (train_key, train_refs),
                                       "eval": (eval_key, eval_refs)})
     return train_refs, eval_refs
@@ -475,6 +513,36 @@ async def _evaluate(training_client, eval_batches, eval_refs, *, loss_cfg, sdk, 
         return {}
     combined = weighted_mean_metrics(parts)
     return {k.replace("dpo/", "dpo/eval_", 1): v for k, v in combined.items()}
+
+
+async def _baseline_eval(args, runlog, training_client, eval_batches, eval_refs, *, loss_cfg, sdk,
+                         watchdog) -> list[str]:
+    """Held-out pass before the first update, logged as the ``pre_training_baseline`` record.
+
+    It sends the same eval batches as the reference pass, so with a reference
+    model and no SFT term its ``dpo/eval_loss`` is ln 2 up to numerical noise.
+    Returns failure messages.
+    """
+    metrics = await _evaluate(training_client, eval_batches, eval_refs, loss_cfg=loss_cfg, sdk=sdk,
+                              watchdog=watchdog)
+    record: dict[str, Any] = {"step": 0, "phase": "pre_training_baseline", **metrics}
+    failures: list[str] = []
+    loss = metrics.get("dpo/eval_loss")
+    if loss is not None and expects_ln2_at_start(args.reference_free, args.sft_weight):
+        record["check/initial_eval_loss_gap_from_ln2"] = initial_loss_gap(loss)
+        message = check_initial_loss(loss, args.initial_eval_loss_tolerance,
+                                     what="Baseline check: dpo/eval_loss",
+                                     flag="--initial_eval_loss_tolerance")
+        if message:
+            failures.append(message)
+            logger.warning(message)
+    if metrics:
+        logger.info("Baseline eval (before any update): loss=%.6f accuracy=%.3f reward_margin=%.4f",
+                    metrics.get("dpo/eval_loss", float("nan")),
+                    metrics.get("dpo/eval_accuracy", float("nan")),
+                    metrics.get("dpo/eval_reward_margin", float("nan")))
+    runlog.log_metrics(record, step=0)
+    return failures
 
 
 async def _step0_checks(args, training_client, datums, step_metrics, *, loss_cfg, sdk,
@@ -596,6 +664,7 @@ async def _train(args, runlog, svc, training_client, tokenizer, *, sdk,
             max_length=args.max_length, split="train", train_split=args.train_split,
             eval_split=args.eval_split, eval_size=args.eval_size, eval_ratio=args.eval_ratio,
             max_rows=args.max_rows, row_token_limit=args.packed_row_token_limit,
+            revision=args.dataset_revision,
         )
     n_batches = len(train_batches)
     if n_batches == 0:
@@ -613,7 +682,7 @@ async def _train(args, runlog, svc, training_client, tokenizer, *, sdk,
                 args.dataset_path, tokenizer, batch_size=args.batch_size,
                 max_length=args.max_length, split="eval", train_split=args.train_split,
                 eval_split=args.eval_split, eval_size=args.eval_size, eval_ratio=args.eval_ratio,
-                row_token_limit=args.packed_row_token_limit,
+                row_token_limit=args.packed_row_token_limit, revision=args.dataset_revision,
             )
     logger.info("Dataset: %d train batches of up to %d pairs, %d eval batches",
                 n_batches, args.batch_size, len(eval_batches))
@@ -645,6 +714,17 @@ async def _train(args, runlog, svc, training_client, tokenizer, *, sdk,
         step = int(resume_record.step) + 1
         logger.info("Resumed from %r; continuing at step %d", resume_record.name, step)
 
+    # A new run's first training step is still at the reference; a resumed run's isn't.
+    fresh_start = resume_record is None
+    baseline_logged = False
+    if fresh_start and eval_batches and args.eval_every > 0 and args.eval_at_start:
+        failures = await _baseline_eval(args, runlog, training_client, eval_batches, eval_refs,
+                                        loss_cfg=loss_cfg, sdk=sdk, watchdog=watchdog)
+        baseline_logged = True
+        if failures and args.strict_checks:
+            raise SystemExit("--strict_checks: " + " ".join(failures))
+    step0_checks_pending = fresh_start
+
     for epoch in range(args.num_epochs):
         for batch_idx in range(n_batches):
             if epoch * n_batches + batch_idx < step:
@@ -668,7 +748,9 @@ async def _train(args, runlog, svc, training_client, tokenizer, *, sdk,
                                            adam_params=adam, sdk=sdk, watchdog=watchdog)
 
             failures: list[str] = []
-            if step == 0:
+            if step0_checks_pending:
+                # The first step that trains, not step 0: a skipped batch 0 must not skip the checks.
+                step0_checks_pending = False
                 failures = await _step0_checks(args, training_client, datums, step_metrics,
                                                loss_cfg=loss_cfg, sdk=sdk, watchdog=watchdog)
                 step_metrics.update({f"data/dropped/{k}": v for k, v in sorted(data_dropped.items())})
@@ -691,7 +773,8 @@ async def _train(args, runlog, svc, training_client, tokenizer, *, sdk,
                 metrics.get("dpo/reward_margin", float("nan")), lr, elapsed,
             )
 
-            if eval_batches and args.eval_every > 0 and step % args.eval_every == 0:
+            if (eval_batches and args.eval_every > 0 and step % args.eval_every == 0
+                    and not (step == 0 and baseline_logged)):
                 eval_metrics = await _evaluate(training_client, eval_batches, eval_refs,
                                                loss_cfg=loss_cfg, sdk=sdk, watchdog=watchdog)
                 metrics.update(eval_metrics)

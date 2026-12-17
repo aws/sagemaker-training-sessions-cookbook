@@ -7,6 +7,7 @@
   "lora_rank": 64,
   "lora_alpha": 128,
   "dataset_path": "HuggingFaceH4/ultrafeedback_binarized",
+  "dataset_revision": "3949bf5f8c17c394422ccfab0c31ea9c20bdeb85",
   "train_split": "train_prefs",
   "eval_split": "test_prefs",
   "batch_size": 64,

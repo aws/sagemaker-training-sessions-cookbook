@@ -24,6 +24,7 @@ from training_sessions_cookbook.preference import dpo
 from training_sessions_cookbook.preference import dpo_data
 from training_sessions_cookbook.preference import dpo_train
 from training_sessions_cookbook.preference import data as kto_data
+from training_sessions_cookbook.service import logprobs
 from training_sessions_cookbook.service.session_watchdog import NullWatchdog
 
 LN2 = math.log(2.0)
@@ -224,7 +225,7 @@ def _row(datum, bad_targets=()):
 
 def test_forward_logprob_rows_keeps_request_order_and_drops_each_rows_last_value():
     flat = [-1.0, -2.0, PAD, -3.0, -4.0, -5.0, PAD]
-    rows = dpo.forward_logprob_rows([{"logprobs": flat}], [2, 3])
+    rows = logprobs.forward_logprob_rows([{"logprobs": flat}], [2, 3])
     assert rows == [[-1.0, -2.0], [-3.0, -4.0, -5.0]]
 
 
@@ -233,10 +234,10 @@ def test_forward_logprob_rows_joins_a_chunked_result_before_splitting():
     # The second entry uses the tensor form ({"data": ...}).
     chunked = [{"logprobs": [-1.0, -2.0, PAD, -3.0]},
                {"logprobs": {"data": [-4.0, -5.0, PAD, -6.0, PAD], "dtype": "float32"}}]
-    rows = dpo.forward_logprob_rows(chunked, [2, 3, 1])
+    rows = logprobs.forward_logprob_rows(chunked, [2, 3, 1])
     assert rows == [[-1.0, -2.0], [-3.0, -4.0, -5.0], [-6.0]]
     # One mapping instead of a list reads the same as a one-entry list.
-    assert dpo.forward_logprob_rows({"logprobs": [-1.0, PAD]}, [1]) == [[-1.0]]
+    assert logprobs.forward_logprob_rows({"logprobs": [-1.0, PAD]}, [1]) == [[-1.0]]
 
 
 @pytest.mark.parametrize("outputs, match", [
@@ -247,13 +248,13 @@ def test_forward_logprob_rows_joins_a_chunked_result_before_splitting():
 ])
 def test_forward_logprob_rows_refuses_a_result_it_cant_place(outputs, match):
     with pytest.raises(RuntimeError, match=match):
-        dpo.forward_logprob_rows(outputs, [2, 1])
+        logprobs.forward_logprob_rows(outputs, [2, 1])
 
 
 def test_pair_reference_splits_at_the_boundary_and_keeps_reply_positions():
     chosen, rejected = _sides()
     datum = dpo.pack_pair(chosen, rejected)
-    (row,) = dpo.forward_logprob_rows([{"logprobs": _row(datum)}], [9])
+    (row,) = logprobs.forward_logprob_rows([{"logprobs": _row(datum)}], [9])
     c, r = dpo.pair_reference(row, chosen, rejected)
     # Chosen reply 11 12 and rejected reply 21 22 23: each side from its first trained target.
     assert c == [-0.11, -0.12] and r == [-0.21, -0.22, -0.23]
@@ -632,10 +633,14 @@ def test_run_scores_the_reference_on_the_trainer_before_any_update(tmp_path):
     sent = client.fb_calls[0][0]
     assert sent[1]["lossFnInputs"]["ref_log_prob"]["data"] == pytest.approx(
         [0, 0, -0.13, 0, 0, -0.21, -0.22, -0.23])
-    assert [r["step"] for r in records] == [0, 1]
-    assert records[0]["check/initial_loss_gap_from_ln2"] == pytest.approx(0.001)
-    assert records[0]["data/num_pairs"] == 2 and records[1]["data/num_pairs"] == 1
-    assert "dpo/eval_loss" in records[0]
+    # The baseline eval record comes first; the in-loop eval at step 0 is then skipped.
+    baseline, step0, step1 = records
+    assert baseline["phase"] == "pre_training_baseline" and baseline["step"] == 0
+    assert "dpo/eval_loss" in baseline and "data/num_pairs" not in baseline
+    assert [r["step"] for r in (step0, step1)] == [0, 1]
+    assert step0["check/initial_loss_gap_from_ln2"] == pytest.approx(0.001)
+    assert step0["data/num_pairs"] == 2 and step1["data/num_pairs"] == 1
+    assert "dpo/eval_loss" not in step0 and "dpo/eval_loss" in step1
 
 
 def _checkpoint(step):
@@ -705,6 +710,111 @@ def test_first_step_check_reruns_step_0_forward_only(tmp_path):
     assert records[0]["check/first_step_loss_after_update"] == pytest.approx(0.6)
     assert records[0]["check/first_step_improvement"] == pytest.approx(LN2 - 0.6)
     assert len(client.fwd_calls) == 1
+
+
+
+def test_baseline_eval_runs_before_the_first_update(tmp_path):
+    client = _MockTrainingClient(losses=[LN2])
+    records = _run_train(tmp_path, client, _args(tmp_path), TRAIN, EVALS)
+    kinds = [e[0] for e in client.log]
+    # The baseline is a plain forward with the training config, after the reference pass
+    # and before the first forward_backward.
+    first_forward = kinds.index("forward")
+    assert max(i for i, k in enumerate(kinds) if k == "reference_forward") < first_forward
+    assert first_forward < kinds.index("forward_backward")
+    assert client.fwd_calls[0][2] != REFERENCE_CONFIG
+    assert records[0]["phase"] == "pre_training_baseline"
+    assert records[0]["check/initial_eval_loss_gap_from_ln2"] == pytest.approx(0.0)
+
+
+def test_baseline_check_stops_a_strict_run_before_any_update(tmp_path):
+    client = _MockTrainingClient(losses=[LN2 + 0.01])
+    with pytest.raises(SystemExit, match="Baseline check: dpo/eval_loss"):
+        _run_train(tmp_path, client, _args(tmp_path, "--strict_checks"), TRAIN, EVALS)
+    assert client.fb_calls == [] and client.optim_calls == []
+
+
+def test_no_eval_at_start_keeps_the_in_loop_step_0_eval(tmp_path):
+    client = _MockTrainingClient()
+    records = _run_train(tmp_path, client, _args(tmp_path, "--no-eval_at_start"), TRAIN, EVALS)
+    assert [r["step"] for r in records] == [0, 1]
+    assert "phase" not in records[0] and "dpo/eval_loss" in records[0]
+
+
+def test_resume_logs_no_baseline(tmp_path):
+    _run_train(tmp_path, _MockTrainingClient(), _args(tmp_path), TRAIN, EVALS)
+    resumed = _MockTrainingClient()
+    records = _run_train(tmp_path, resumed, _args(tmp_path), TRAIN, EVALS, resume_record=_checkpoint(0))
+    new = records[3:]  # the first run wrote baseline, step 0 and step 1
+    assert [r.get("phase") for r in new] == [None] and new[0]["step"] == 1
+    assert "check/initial_loss_gap_from_ln2" not in new[0]
+
+
+def test_step0_checks_run_on_the_first_step_that_trains(tmp_path):
+    # Every pair of batch 0 has a non-finite reference value, so batch 0 is skipped.
+    train = [[_pair(chosen=[77])], [_pair()]]
+    client = _MockTrainingClient(losses=[1.5], bad_targets={77})
+    with pytest.raises(SystemExit, match="Step-0 check"):
+        _run_train(tmp_path, client, _args(tmp_path, "--eval_every", "0", "--strict_checks"),
+                   train, [])
+    assert len(client.fb_calls) == 1  # the step that trained batch 1, then the stop
+
+    warn = _MockTrainingClient(losses=[LN2 + 0.002], bad_targets={77})
+    records = _run_train(tmp_path / "warn", warn, _args(tmp_path / "warn", "--eval_every", "0"),
+                         train, [])
+    assert [r["step"] for r in records] == [1]
+    assert records[0]["check/initial_loss_gap_from_ln2"] == pytest.approx(0.002)
+
+
+class _FailingEvalReferenceClient(_MockTrainingClient):
+    """Fails the reference forward of the eval batch (the only one-datum batch scored last)."""
+
+    def __init__(self, fail_on_call, **kw):
+        super().__init__(**kw)
+        self.fail_on_call = fail_on_call
+
+    async def forward_async(self, datums, loss_fn=None, loss_fn_config=None):
+        if loss_fn_config == REFERENCE_CONFIG and len(self.ref_calls) + 1 == self.fail_on_call:
+            self.ref_calls.append((datums, loss_fn, loss_fn_config))
+            raise RuntimeError("eval reference call failed")
+        return await super().forward_async(datums, loss_fn=loss_fn, loss_fn_config=loss_fn_config)
+
+
+def test_train_reference_is_saved_before_the_eval_pass_and_reused(tmp_path):
+    failing = _FailingEvalReferenceClient(fail_on_call=3)  # train batches are calls 1 and 2
+    with pytest.raises(RuntimeError, match="eval reference call failed"):
+        _run_train(tmp_path, failing, _args(tmp_path), TRAIN, EVALS)
+    assert failing.fb_calls == []
+    with np.load(tmp_path / "dpo_reference.npz") as data:
+        assert "train_key" in data and "eval_key" not in data
+
+    # A new attempt in the same folder scores only the eval batch, then trains as usual.
+    again = _MockTrainingClient()
+    records = _run_train(tmp_path, again, _args(tmp_path), TRAIN, EVALS)
+    assert [e for e in again.log if e[0] == "reference_forward"] == [("reference_forward", 1)]
+    assert [r["step"] for r in records if r.get("phase") is None] == [0, 1]
+    sent = again.fb_calls[0][0]
+    assert sent[1]["lossFnInputs"]["ref_log_prob"]["data"] == pytest.approx(
+        [0, 0, -0.13, 0, 0, -0.21, -0.22, -0.23])
+    with np.load(tmp_path / "dpo_reference.npz") as data:
+        assert "train_key" in data and "eval_key" in data
+
+
+def test_an_unreadable_cache_is_scored_again_by_a_new_run(tmp_path):
+    (tmp_path / "dpo_reference.npz").write_bytes(b"not an npz file")
+    client = _MockTrainingClient()
+    records = _run_train(tmp_path, client, _args(tmp_path), TRAIN, EVALS)
+    assert len(client.ref_calls) == 3 and [r["step"] for r in records][-2:] == [0, 1]
+
+
+def test_a_cache_for_other_pairs_is_not_reused_by_a_new_run(tmp_path):
+    _run_train(tmp_path, _MockTrainingClient(), _args(tmp_path), TRAIN, EVALS)
+    other = [[_pair(rejected=[25])]]
+    client = _MockTrainingClient()
+    _run_train(tmp_path, client, _args(tmp_path), other, EVALS)
+    # The train split's key differs, so it is scored again; the eval split matches and is reused.
+    assert [e for e in client.log if e[0] == "reference_forward"] == [("reference_forward", 1)]
+    assert client.ref_calls[0][0][0]["lossFnInputs"]["target_tokens"]["data"][-1] == 25
 
 
 # === SDK feature detection ============================================
@@ -793,10 +903,12 @@ def test_build_dpo_pairs_shares_the_prompt_and_counts_drops():
         {"prompt": "Q", "chosen": "x" * 500, "rejected": "bad"},   # side too long
         {"prompt": "Q", "chosen": " ", "rejected": "bad"},          # empty reply
         {"prompt": "Q", "chosen": "only"},                          # bad row
+        {"prompt": "Q", "chosen": "same", "rejected": "same"},      # identical replies
     ]
     pairs, dropped = dpo_data.build_dpo_pairs(rows, _ChatTokenizer(), max_length=200)
     assert len(pairs) == 1
-    assert dict(dropped) == {"side_too_long": 1, "empty_reply": 1, "bad_row": 1}
+    assert dict(dropped) == {"side_too_long": 1, "empty_reply": 1, "bad_row": 1,
+                             "identical_replies": 1}
     tok = _ChatTokenizer()
     p = pairs[0]
     assert tok.decode(p.prompt_tokens) == (
@@ -821,6 +933,31 @@ def test_build_dpo_pairs_applies_the_packed_row_limit():
     pairs, dropped = dpo_data.build_dpo_pairs(rows, _ChatTokenizer(), max_length=4096,
                                               row_token_limit=50)
     assert pairs == [] and dict(dropped) == {"row_too_long": 1}
+
+
+def test_dataset_revision_reaches_load_dataset(monkeypatch):
+    calls = []
+
+    class _DatasetDict(dict):
+        pass
+
+    def load_dataset(path, revision=None):
+        calls.append((path, revision))
+        return _DatasetDict(train=[{"prompt": "Q", "chosen": "a", "rejected": "b"}])
+
+    monkeypatch.setitem(sys.modules, "datasets",
+                        types.SimpleNamespace(load_dataset=load_dataset, DatasetDict=_DatasetDict))
+    monkeypatch.setattr(dpo_data, "_pick_hf_split", lambda ds, split, **kw: ds["train"])
+    rows = dpo_data.load_pair_rows("org/prefs", "train", revision="abc123")
+    assert calls == [("org/prefs", "abc123")] and len(rows) == 1
+
+
+def test_the_preset_pins_the_dataset_revision():
+    path = os.path.join(os.path.dirname(dpo_train.__file__), os.pardir, "recipes",
+                        "preference_dpo", "configs", "dpo_ultrafeedback.json")
+    args = dpo_train.parse_args(["--config", path])
+    assert args.dataset_path == "HuggingFaceH4/ultrafeedback_binarized"
+    assert args.dataset_revision == "3949bf5f8c17c394422ccfab0c31ea9c20bdeb85"
 
 
 def test_load_pair_rows_carves_disjoint_jsonl_splits(tmp_path):

@@ -44,7 +44,8 @@ Three row shapes load:
 - **`HuggingFaceH4/ultrafeedback_binarized`** (the preset; MIT): `chosen` and
   `rejected` are whole conversations ending in the assistant reply. Use the
   `train_prefs` and `test_prefs` splits (the recipe picks them by default for
-  this dataset).
+  this dataset). The preset pins the dataset to one commit with
+  `--dataset_revision`, so a hub update can't change its rows.
 - **`Anthropic/hh-rlhf`** (MIT): `chosen` and `rejected` are
   `Human:`/`Assistant:` transcripts; the turns before the last reply become the
   prompt.
@@ -58,7 +59,9 @@ Three row shapes load:
 
 Earlier turns are prompt only (weight 0); only the final reply is scored. A row
 whose chosen and rejected conversations disagree before the final reply is
-dropped.
+dropped, and so is a row whose chosen and rejected replies are the same text
+(`identical_replies`): its margin is 0 under any policy, so it adds no gradient
+but would still count in `dpo/num_pairs` and `dpo/accuracy`.
 
 Pairs are rendered in the same qwen3 chat layout as the KTO and SFT recipes:
 the prompt ends with the assistant header and an empty `<think>` block, and
@@ -107,8 +110,11 @@ would notice the wrong values.
 The reference calls use the same batches as training, so each one is the size
 of a training call. The values are cached in `{run_folder}/dpo_reference.npz`
 (about 4 bytes per reply token), under a key built from the pairs' tokens, the
-batches, the base model and the tokenizer.
-`--reference_free` skips the reference entirely.
+batches, the base model and the tokenizer. The train values are saved as soon
+as they are scored, before the eval pass. A new run in the same `--log_path`
+reuses any split the cache already holds under the same key, because before
+its first update that session is the same base model; it scores only what is
+missing. `--reference_free` skips the reference entirely.
 
 **Resume.** After the first update the session is no longer the reference
 model, so it can't score the reference again. `--resume` reads the cache, and
@@ -127,25 +133,41 @@ tokenizer). Resume with the settings of the original run.
 | `dpo/reward_margin` | chosen minus rejected reward | widening (> 0) |
 | `dpo/sft_loss` | chosen-side NLL, only with `--sft_weight > 0` | steady or falling |
 | `data/num_pairs` | pairs sent this step, counted by the client | close to `--batch_size` |
-| `check/initial_loss_gap_from_ln2` | step 0 only: `abs(dpo/loss - ln 2)` | below `--initial_loss_tolerance` |
+| `check/initial_loss_gap_from_ln2` | first training step only: `abs(dpo/loss - ln 2)` | below `--initial_loss_tolerance` |
+| `check/initial_eval_loss_gap_from_ln2` | baseline record only: `abs(dpo/eval_loss - ln 2)` | below `--initial_eval_loss_tolerance` |
 
 Every `--eval_every` steps a forward-only pass over the held-out pairs adds
 `dpo/eval_loss`, `dpo/eval_accuracy`, `dpo/eval_reward_margin` and the other
 `dpo/eval_*` metrics to that step's record. The held-out margin and accuracy
 are the numbers to trust.
 
+**Baseline.** Before the first update, the recipe runs one held-out pass and
+writes it to `metrics.jsonl` as its own record, with `"step": 0` and
+`"phase": "pre_training_baseline"`, as the RL recipes do with `--val_at_start`.
+The in-loop eval at step 0 is then skipped. `--no-eval_at_start` turns the
+baseline off.
+
 If `dpo/chosen_reward` falls along with `dpo/rejected_reward`, the model is
 buying margin by lowering the probability of both replies. Lower the learning
 rate, raise `--beta`, or add a small `--sft_weight`.
 
-**Step-0 check.** When the run uses a reference and `--sft_weight` is 0, the
-recipe logs `check/initial_loss_gap_from_ln2` and warns when it exceeds
-`--initial_loss_tolerance` (0.05). The reference comes from the same session
-and the same weights, so the gap should be numerical noise. A large gap means
-the reference values were matched to the wrong pairs, or the reference isn't
-the starting weights.
-`--strict_checks` stops the run instead of warning; `--check_first_step`
-also re-runs step 0's batch after the first update and checks the loss dropped.
+**Step-0 checks.** When the run uses a reference and `--sft_weight` is 0,
+every loss before the first update should be ln 2: each pair's margin is 0.
+The recipe checks it twice:
+
+- The baseline's `dpo/eval_loss`, logged as `check/initial_eval_loss_gap_from_ln2`,
+  against `--initial_eval_loss_tolerance` (1e-3). The baseline sends the same
+  eval batches the reference pass scored, so the gap should be numerical noise.
+- The first training step's `dpo/loss`, logged as
+  `check/initial_loss_gap_from_ln2`, against `--initial_loss_tolerance`
+  (0.05). It runs on the first step that trains, so it still runs when batch 0
+  has no pair that can be sent.
+
+A large gap means the reference values were matched to the wrong pairs, or the
+reference isn't the starting weights. Each check warns; `--strict_checks`
+stops the run instead (the baseline check stops it before any update).
+`--check_first_step` also re-runs the first step's batch after its update and
+checks the loss dropped.
 
 ## Expected results
 
@@ -171,7 +193,9 @@ steps), with metrics and plots in `results/preference_dpo/`.
 | `--max_length` | `4096` | longest side; longer pairs are dropped |
 | `--learning_rate` | `5e-6` | preference tuning wants a smaller LR than SFT |
 | `--eval_every` | `50` | held-out pass cadence (`0` disables) |
-| `--strict_checks` | off | stop the run when a step-0 check fails |
+| `--eval_at_start` | on | held-out baseline before the first update |
+| `--dataset_revision` | none | HuggingFace dataset commit to load; the preset pins one |
+| `--strict_checks` | off | stop the run when a step-0 or baseline check fails |
 
 The SDK may split a large step into several requests; the service adds the
 gradients and divides by the step's total pair count at `optim_step`, so the

@@ -44,6 +44,7 @@ python -m training_sessions_cookbook.recipes.preference_dpo.train \
     --output_s3_path="$OUTPUT_S3_PATH" \
     --region=us-west-2 \
     --dataset_path=HuggingFaceH4/ultrafeedback_binarized \
+    --dataset_revision=3949bf5f8c17c394422ccfab0c31ea9c20bdeb85 \
     --train_split=train_prefs \
     --eval_split=test_prefs \
     --eval_size=512 \

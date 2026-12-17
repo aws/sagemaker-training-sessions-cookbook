@@ -8,6 +8,7 @@ Both training paths (``rl/`` and ``sft/``) run on the same service. The pieces t
 * :mod:`service.runlog`: run folder, config snapshot, logging, metrics log.
 * :mod:`service.mlflow_log`: optional MLflow (SageMaker MLflow App) publishing.
 * :mod:`service.data_io`: shared dataset file readers.
+* :mod:`service.logprobs`: per-token log-probs out of a ``forward`` result, one row per datum.
 """
 
 from __future__ import annotations
