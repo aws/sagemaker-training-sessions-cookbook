@@ -133,7 +133,9 @@ OPD steps.
 
 In-loop validation: IFEval prompt-level strict accuracy on all 541 prompts,
 4 samples each at T=1.0 (avg@4, n = 2,164; standard error about ±0.006 near
-0.9), in reasoning mode. Step 0 is the SFT checkpoint. Both arms generate 256
+0.9), in reasoning mode. In-loop validation samples at T=1.0, like the training
+rollouts, because avg@4 needs four distinct samples per prompt; the held-out
+table below decodes at T=0. Step 0 is the SFT checkpoint. Both arms generate 256
 training rollouts per update (OPD 256 prompts × 1, GRPO 64 prompts × 4), so the
 comparison is at matched rollouts; it is reported up to **60 updates = 15,360
 rollouts**.
@@ -150,9 +152,16 @@ rollouts**.
 
 Qwen3.5-9B itself scores 0.9076 on the same protocol (mean of 5 replicates,
 0.9030–0.9117). The two step-0 values are the same SFT checkpoint scored in two
-validation passes. These runs scored the teacher serially (the presets now
-score it concurrently) and GRPO sampled with 64 rollout workers (the preset
-uses 256); both change the wall clock, not the updates.
+validation passes, 0.016 apart: treat differences of that size as noise (it is
+larger than the binomial standard error because samples of one prompt are
+correlated).
+
+These runs used the code before the `time/*` sampling-split metrics landed, so
+the committed metrics do not have them. They scored the teacher serially (the
+presets now score it concurrently), GRPO sampled with 64 rollout workers (the
+preset uses 256), and GRPO was launched for a full epoch (`max_steps` 284 in its
+config); both arms are reported at 60 updates. None of this changes the updates,
+only the wall clock.
 
 ![learning curves](../../../results/recover_if/learning.png)
 
@@ -190,12 +199,11 @@ each recovery run. \* Qwen3.5-9B's low code score is mostly response format
    ([Motivation](#how-the-sft-is-rendered-matters-more-than-the-recovery-method)).
 2. **Both methods recover the objective.** IFEval comes back to the
    pre-fine-tune level with either method.
-3. **OPD gets there in fewer rollouts; GRPO keeps climbing.** OPD reaches
-   0.9191 after 20 updates (5,120 rollouts) and then stays within
-   0.9071–0.9210. GRPO is at 0.8785 after 20 updates, ties OPD at 50 and is
-   ahead at 60 (0.9210 against 0.9113). If the budget is a few thousand
-   rollouts, OPD; if only the objective matters and the budget is larger, GRPO
-   is competitive.
+3. **OPD gets there in fewer rollouts.** OPD reaches 0.9191 after 20 updates
+   (5,120 rollouts), against 0.8785 for GRPO. By 50–60 updates the two perform
+   similarly (within the 0.016 noise floor above). GRPO hill-climbs the reward
+   directly, so run long enough it generally overtakes OPD on the objective;
+   the goal here is recovery, and OPD gets there faster.
 4. **OPD preserves more of what you did not train on.** In the held-out table, on MMLU-Pro, OPD returns
    to 0.7905 against Qwen3.5-9B's 0.7960; GRPO stays at 0.6915. OPD imitates the
    whole distribution of the pre-fine-tune model, GRPO only the part the verifier
@@ -673,7 +681,10 @@ imitating a teacher that never concludes rewards "keep thinking", so length can
 collapse while every other metric looks fine. Two controls:
 
 - `--truncation_reward -0.1` (set in both presets) replaces the *grade* of a
-  truncated response, so the task signal stops rewarding non-termination.
+  truncated response, so the task signal stops rewarding non-termination. In
+  OPD it only acts through the task term: at `alpha_task 0` (these presets) it
+  has no effect, and with `alpha_task > 0` it is how a length penalty enters
+  the distillation advantage alongside the teacher signal.
 - `--distill_skip_truncated` (off by default) withholds truncated responses from
   the teacher entirely. It also catches a reasoning block that opened and never
   closed.
@@ -699,7 +710,7 @@ with falling length is the signature.
 | `--lora_rank` / `--lora_alpha` | `64` / `128` | **must match the SFT stage** |
 | `--max_tokens` | `16384` | drop to 8192 for a smoke run |
 | `--reasoning` | SFT `off`, recovery `auto` | see [Motivation](#how-the-sft-is-rendered-matters-more-than-the-recovery-method) |
-| `--truncation_reward` | `-0.1` | stops the task term rewarding non-termination |
+| `--truncation_reward` | `-0.1` | stops the task term rewarding non-termination; no effect in OPD at `alpha_task 0` |
 | `--env_type` / `--ifeval_val` | `ifeval` / `ifeval` | IFTrain prompts; validation = IFEval |
 | `--advantage_mode` | `grouped` | required even at `alpha_task 0` (plumbing) |
 | `--max_fb_request_bytes` | `8000000` (default) | splits a forward_backward sub-batch under the service's 11 MB request limit |

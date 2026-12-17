@@ -29,10 +29,6 @@ code-rl = [
     "aiohttp",
     "datasets",
 ]
-# mlflow + the sagemaker-mlflow auth plugin are only needed when publishing
-# training metrics to MLflow via --mlflow_tracking_uri (a SageMaker managed
-# MLflow App ARN or any MLflow tracking URI). Imported lazily; training runs
-# fine without them.
 # datasets + langdetect + nltk are only needed for the instruction-following
 # env and IFEval evaluation (--env_type ifeval, tools/eval_ifeval.py).
 # langdetect backs IFEval's language checks; nltk's Punkt models (after
@@ -43,6 +39,10 @@ ifeval = [
     "langdetect",
     "nltk",
 ]
+# mlflow + the sagemaker-mlflow auth plugin are only needed when publishing
+# training metrics to MLflow via --mlflow_tracking_uri (a SageMaker managed
+# MLflow App ARN or any MLflow tracking URI). Imported lazily; training runs
+# fine without them.
 mlflow = [
     "mlflow",
     "sagemaker-mlflow",

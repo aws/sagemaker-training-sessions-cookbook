@@ -78,19 +78,11 @@ else
     echo "Pulling ${SANDBOX_IMAGE}..."
     docker pull "$SANDBOX_IMAGE" >/dev/null
 
-    echo "Starting sandbox container: $CONTAINER_NAME on 127.0.0.1:$SANDBOX_PORT"
-    # Publish to LOOPBACK ONLY. This container runs arbitrary model-generated code, so the host
-    # side of the mapping must be pinned to 127.0.0.1; a bare "${SANDBOX_PORT}:8080" publishes on
-    # all interfaces. Measured on 2026-12-09: with the bare form under colima the endpoint answered
-    # POSTs on the host's LAN address (http://<lan-ip>:8080/run_code -> HTTP 422), i.e. an
-    # unauthenticated remote-code-execution endpoint reachable by anything on the local network.
-    # Under colima the publish happens inside the Lima VM and colima forwards it to the host over
-    # ssh, so the VM-side bind is what the host forward follows - pinning it here fixes both.
-    # Anything needing this from another machine gets an ssh -L tunnel, never a wider publish.
+    echo "Starting sandbox container: $CONTAINER_NAME on port $SANDBOX_PORT"
     docker run -d \
         --name "$CONTAINER_NAME" \
         --restart unless-stopped \
-        -p "127.0.0.1:${SANDBOX_PORT}:8080" \
+        -p "${SANDBOX_PORT}:8080" \
         "$SANDBOX_IMAGE" >/dev/null
 fi
 

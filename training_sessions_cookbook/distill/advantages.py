@@ -138,8 +138,6 @@ class DistillAdvantageFn:
                  reference: Optional[Teacher] = None,
                  ref_kl_coef: float = 0.0,
                  clip_mode: str = "both",
-                 token_dump_dir: Optional[str] = None,
-                 token_dump_sequences: int = 0,
                  think_end_marker: Optional[list[int]] = None) -> None:
         if task_lambda is not None and not 0.0 <= task_lambda <= 1.0:
             raise ValueError(f"task_lambda must be in [0, 1] (got {task_lambda})")
@@ -151,14 +149,6 @@ class DistillAdvantageFn:
         self.context = context
         self.adv_clip = adv_clip
         self.clip_mode = clip_mode
-        # Per-token dump. Everything else this class emits is reduced to one scalar per step, so
-        # the reverse-KL DISTRIBUTION and where in a sequence the advantage concentrates are
-        # unrecoverable after a run. Capped per step because 32x8 sequences x up to 64K tokens is
-        # far too much to keep for 100 steps; 1-2 sequences gives distributions and positional
-        # structure at negligible cost.
-        self.token_dump_dir = token_dump_dir
-        self.token_dump_sequences = int(token_dump_sequences)
-        self._dumped_this_step = 0
         self.alpha_task = float(alpha_task)
         self.teacher_temperature = float(teacher_temperature)
         self.task_lambda = task_lambda
@@ -188,7 +178,6 @@ class DistillAdvantageFn:
         self._checked = False
 
     async def __call__(self, groups, *, step: int, sampling_client: Any = None):
-        self._dumped_this_step = 0
         self._step = step
         await self.teacher.update(step, sampling_client)
         # GRPO's grouped advantages give the flat transition order the loop
@@ -253,7 +242,6 @@ class DistillAdvantageFn:
             self._boundary_diagnostics(t, raw)
             scored = [lp is not None and math.isfinite(lp) and math.isfinite(s)
                       for s, lp in zip(t.act_logprobs, teacher_lp)]
-            raw_unclipped = list(raw)
             penalty = None
             if ref_lp is not None:
                 penalty = reference_kl_penalty(t.act_logprobs, ref_lp, self.ref_kl_coef)
@@ -275,7 +263,6 @@ class DistillAdvantageFn:
                 active -= sum(1 for j in range(start, len(raw))
                               if t.act_tokens[j] in self.stop_token_ids and scored[j])
             distill[id(t)] = (raw, max(active, 0))
-            self._dump_tokens(t, teacher_lp, raw_unclipped, raw, penalty, scored, start)
             self._stats.add_sequence(t.act_logprobs, teacher_lp, clip=self.adv_clip,
                                      teacher_temperature=self.teacher_temperature)
 
@@ -311,52 +298,6 @@ class DistillAdvantageFn:
             self._skipped_unclosed += 1
             return True
         return False
-
-    def _dump_tokens(self, t, teacher_lp, adv_pre, adv_final, penalty, scored, start) -> None:
-        """Append one JSONL record per dumped sequence: the aligned per-token arrays.
-
-        Written because every other distillation metric is a per-step scalar, so after a run the
-        reverse-KL distribution (beyond p50/p95) and the POSITION of large advantages cannot be
-        recovered. ``adv_pre`` is before the reference-KL subtraction and any post-clip,
-        ``adv_final`` is what the loss actually sees - keeping both is the only way to see what
-        the clip and the penalty each did.
-
-        Best-effort: a dump failure must never take down a training step, so every error is
-        swallowed. Capped by ``token_dump_sequences`` per step.
-        """
-        if not self.token_dump_dir or self._dumped_this_step >= self.token_dump_sequences:
-            return
-        try:
-            import json
-            import os
-            os.makedirs(self.token_dump_dir, exist_ok=True)
-            n = len(t.act_tokens)
-            rec = {
-                "step": getattr(self, "_step", None),
-                "seq_index": self._dumped_this_step,
-                "clip_mode": self.clip_mode,
-                "adv_clip": self.adv_clip,
-                "ref_kl_coef": self.ref_kl_coef,
-                "teacher_temperature": self.teacher_temperature,
-                "reasoning_mask_start": start,
-                "n_prompt_tokens": len(getattr(t, "obs_tokens", []) or []),
-                "n_response_tokens": n,
-                "reward": float(getattr(t, "reward", float("nan"))),
-                "done": bool(getattr(t, "done", False)),
-                "tokens": list(t.act_tokens),
-                "student_logprob": [None if s is None else float(s) for s in t.act_logprobs],
-                "teacher_logprob": [None if x is None else float(x) for x in teacher_lp],
-                "adv_pre_penalty": [float(x) for x in adv_pre],
-                "adv_final": [float(x) for x in adv_final],
-                "ref_penalty": None if penalty is None else [float(x) for x in penalty],
-                "scored": [bool(x) for x in scored],
-            }
-            path = os.path.join(self.token_dump_dir, f"tokens_step{rec['step']:05d}.jsonl")
-            with open(path, "a") as fh:
-                fh.write(json.dumps(rec) + "\n")
-            self._dumped_this_step += 1
-        except Exception:
-            pass
 
     def _boundary_diagnostics(self, t, raw) -> None:
         """Accumulate the raw advantage at the end of reasoning and at the stop token.
@@ -406,6 +347,12 @@ class DistillAdvantageFn:
 
         Best-effort like rollouts: one failed request leaves its sequence
         unscored instead of failing the step. A dead session still raises.
+
+        There is no retry: an unscored sequence gets advantage 0 and the step
+        trains on the rest. Watch ``distill/frac_sequences_scored``; if it drops
+        below 1.0, the teacher is failing on some rollouts, and adding a retry
+        (or failing the step) is the fix. It stayed at 1.0 for every step of the
+        reported recover_if run.
         """
         try:
             return await self.teacher.score(query.tokens, query.n_tail)

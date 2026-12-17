@@ -27,7 +27,6 @@ Programmatic use mirrors the RL recipes::
 
 from __future__ import annotations
 
-import os
 
 import argparse
 import asyncio
@@ -163,16 +162,6 @@ def add_distill_args(parser: argparse.ArgumentParser, method: str) -> None:
                         "for any token the two encode differently).")
     g.add_argument("--adv_clip", type=float, default=None,
                    help="Clip each per-token advantage to [-c, c]. Unset = unclipped.")
-    g.add_argument("--distill_token_dump", type=int, default=0, metavar="N",
-                   help="Dump aligned PER-TOKEN arrays for the first N sequences of each step: "
-                        "token ids, student and teacher log-probs, the advantage before the "
-                        "reference-KL subtraction and after the final clip, the reference "
-                        "penalty, and the scored/mask flags. Every other distillation metric is "
-                        "a per-step scalar, so without this the reverse-KL distribution and the "
-                        "position of large advantages cannot be recovered after a run. Written "
-                        "to <run_folder>/token_dump/tokens_stepNNNNN.jsonl. N=2 is enough for "
-                        "distributions; N is capped per step because 32x8 sequences x 64K tokens "
-                        "is far too much to keep for 100 steps.")
     g.add_argument("--clip_mode", choices=("none", "pre", "post", "both"), default="both",
                    help="WHERE the clip is applied relative to the reference-KL subtraction, "
                         "as an ablation knob. none = never clip, which reproduces Thinking "
@@ -478,9 +467,6 @@ async def make_advantage_fn(*, args, backend, tokenizer, template_fn) -> Distill
     return DistillAdvantageFn(
         teacher=teacher, context=context, adv_clip=args.adv_clip,
         clip_mode=args.clip_mode,
-        token_dump_dir=(os.path.join(args.log_path, "token_dump")
-                        if getattr(args, "log_path", None) and args.distill_token_dump else None),
-        token_dump_sequences=args.distill_token_dump,
         alpha_task=args.alpha_task, teacher_temperature=args.teacher_temperature,
         logprob_check_samples=args.logprob_check_samples,
         task_lambda=args.sdpo_lambda,
