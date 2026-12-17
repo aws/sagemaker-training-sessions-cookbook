@@ -169,6 +169,89 @@ def test_result_with_liveness_honours_total_timeout():
 
 
 
+def test_initial_bind_is_liveness_guarded_on_the_checkpoint_path(monkeypatch):
+    """``--init_from_checkpoint`` setup must not hang on a dead session either.
+
+    The non-checkpoint path's save is guarded, but the checkpoint path's
+    BLOCKING ``save_weights_and_get_sampling_client("initial-bound")`` was
+    called straight through. It polls the service in a loop, so an unguarded
+    wait there is the original hang-while-billing hole one call later: a session
+    that dies during it raises nothing, so the stop-on-failure cleanup in
+    ``create()`` never fires and the dead session keeps billing.
+
+    (A long wait here is NOT by itself evidence of a slow service: one 31-minute
+    case was traced to the client machine suspending mid-poll. This guard is for
+    server-side death, which it can detect, not for a suspended client, which it
+    cannot.)
+    """
+    from unittest import mock
+
+    from training_sessions_cookbook.rl.backends import service as svc_mod
+
+    # Total wait is bounded by the train-class timeout, so the watchdog polls
+    # DescribeTrainingSession instead of blocking for the whole poll interval.
+    monkeypatch.setenv("TRAIN_OP_TIMEOUT_SECONDS", "0.5")
+
+    transport = _Transport(status="Failed", reason="engine fault during bind")
+    svc, tc = _Svc(transport), mock.Mock()
+    tc.save_weights_for_sampler.return_value.result.return_value = mock.Mock()
+    # The bind blocks forever, as it does when the session is already dead.
+    tc.save_weights_and_get_sampling_client.side_effect = (
+        lambda *a, **k: __import__("threading").Event().wait()
+    )
+    args = mock.Mock(base_model_arn="arn:x", role_arn="arn:r",
+                     model_package_group_arn="arn:g", output_s3_path="s3://b/",
+                     lora_rank=8, lora_alpha=16, run_name="t",
+                     init_from_checkpoint="arn:aws:sagemaker:::model-package/g/6",
+                     training_session_name="bind-test")
+
+    with mock.patch.object(svc_mod, "open_session",
+                           return_value=(svc, tc, mock.Mock())):
+        with pytest.raises(RuntimeError) as exc:
+            svc_mod.ServiceBackend.create(args)
+    assert "engine fault during bind" in str(exc.value)
+    tc.stop.assert_called_once()
+
+
+def test_checkpoint_path_does_not_save_the_same_weights_twice():
+    """`save_weights_and_get_sampling_client` saves internally; don't save first.
+
+    Measured on the service (2026-12-11): a `--init_from_checkpoint` run registered BOTH
+    model package version 8 ("initial", 15:21:48) and version 9
+    ("initial-bound", 15:22:01) -- two 692 MB artifacts of identical weights 13s
+    apart, plus a wasted ExecuteTrainingOperation and sequence number. The
+    non-checkpoint path correctly registers one.
+    """
+    from unittest import mock
+
+    from training_sessions_cookbook.rl.backends import service as svc_mod
+
+    base = dict(base_model_arn="arn:x", role_arn="arn:r",
+                model_package_group_arn="arn:g", output_s3_path="s3://b/",
+                lora_rank=8, lora_alpha=16, run_name="t",
+                training_session_name="save-count")
+
+    # Checkpoint path: exactly one setup call, the save+bind one.
+    svc, tc = mock.Mock(), mock.Mock()
+    args = mock.Mock(init_from_checkpoint="arn:…:model-package/g/6", **base)
+    with mock.patch.object(svc_mod, "open_session",
+                           return_value=(svc, tc, mock.Mock())):
+        svc_mod.ServiceBackend.create(args)
+    tc.save_weights_and_get_sampling_client.assert_called_once_with("initial-bound")
+    tc.save_weights_for_sampler.assert_not_called()
+    tc.create_sampling_client.assert_not_called()
+
+    # Non-checkpoint path: unchanged -- one standalone save, ARN-less client.
+    svc, tc = mock.Mock(), mock.Mock()
+    args = mock.Mock(init_from_checkpoint=None, **base)
+    with mock.patch.object(svc_mod, "open_session",
+                           return_value=(svc, tc, mock.Mock())):
+        svc_mod.ServiceBackend.create(args)
+    tc.save_weights_for_sampler.assert_called_once_with("initial")
+    tc.create_sampling_client.assert_called_once_with()
+    tc.save_weights_and_get_sampling_client.assert_not_called()
+
+
 def test_guard_raises_the_distinct_dead_session_type():
     from training_sessions_cookbook.service.session_watchdog import SessionDeadError
 

@@ -25,12 +25,13 @@ from .runlog import (
     setup_file_logging,
 )
 from .schedule import learning_rate
-from .session import open_session
+from .session import bind_sampling_weights, open_session
 
 __all__ = [
     "checkpoint_utils",
     "read_jsonl",
     "open_session",
+    "bind_sampling_weights",
     "make_datum",
     "tensordata",
     "learning_rate",

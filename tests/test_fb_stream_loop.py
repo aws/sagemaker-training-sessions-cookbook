@@ -89,3 +89,57 @@ def test_all_failed_rollouts_never_reach_optimizer(tmp_path):
     assert backend.fb_submissions == []
     assert backend.finish_calls == 0
     assert backend.train_steps == 0
+
+
+def test_streamed_step_logs_sample_time_split(tmp_path):
+    """Streamed steps log decode / after-decode / advantage / fb-submit seconds,
+    and decode + after_decode adds back up to sample_seconds."""
+    import json, os
+    backend = StreamingMockBackend()
+    args = _args(tmp_path, fb_stream_chunks=2)
+    _run(args, backend)
+    rows = [json.loads(l) for l in open(os.path.join(str(tmp_path), "metrics.jsonl"))]
+    steps = [r for r in rows if "time/sample_seconds" in r]
+    assert steps
+    for r in steps:
+        for k in ("time/decode_seconds", "time/after_decode_seconds",
+                  "time/advantage_seconds", "time/fb_submit_seconds"):
+            assert k in r and r[k] >= 0, (k, r.get(k))
+        total = r["time/decode_seconds"] + r["time/after_decode_seconds"]
+        assert abs(total - r["time/sample_seconds"]) < 1e-3
+
+
+def test_advantage_concurrency_overlaps_slow_advantage_stage(tmp_path):
+    """--advantage_concurrency N lets several groups' advantage stage (OPD:
+    teacher scoring) run at once; 0 keeps it serial. Either way every episode
+    reaches forward_backward and each step still ends in one finish."""
+    import json, os
+    from tests.test_backend_loop import rl
+    from training_sessions_cookbook.rl.advantages import compute_grouped_advantages
+
+    def make_adv(state):
+        async def adv(groups, *, step, sampling_client):
+            state["now"] += 1
+            state["max"] = max(state["max"], state["now"])
+            await asyncio.sleep(0.05)
+            state["now"] -= 1
+            return compute_grouped_advantages(groups)
+        return adv
+
+    dataset = [{"question": "What is 6*7?", "answer": "42"} for _ in range(8)]
+    for conc, want_parallel in ((0, False), (4, True)):
+        state = {"now": 0, "max": 0}
+        backend = StreamingMockBackend()
+        d = tmp_path / f"c{conc}"
+        d.mkdir()
+        args = _args(d, fb_stream_chunks=2, advantage_concurrency=conc, batch_size=4)
+        asyncio.run(rl.run_training(
+            args, backend, dataset, tokenizer=backend.tokenizer,
+            env_factory=rl.get_env_factory(args.env_type, args),
+            template_fn=rl.apply_qwen3_general, advantage_fn=make_adv(state)))
+        assert (state["max"] > 1) == want_parallel, (conc, state)
+        assert backend.finish_calls == 2          # 8 prompts / batch 4
+        assert sum(backend.fb_submissions) == 2 * 4 * 2   # steps x groups x K
+        rows = [json.loads(l) for l in open(os.path.join(str(d), "metrics.jsonl"))]
+        inflight = [r["time/advantage_inflight_max"] for r in rows if "time/advantage_inflight_max" in r]
+        assert inflight and (max(inflight) > 1) == want_parallel

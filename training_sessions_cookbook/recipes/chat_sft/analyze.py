@@ -28,6 +28,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from sagemaker.train.training_session import SamplingParams, ServiceClient
 
+from training_sessions_cookbook.service.session import bind_sampling_weights
 from training_sessions_cookbook.sft.data import load_conversations
 
 
@@ -199,7 +200,7 @@ def run_inference_comparison(
             print(f"  Base model: {i+1}/{len(samples)} done")
 
         print(f"Loading checkpoint {model_package_arn}...")
-        training_client.load_weights_for_sampling(model_package_arn)
+        bind_sampling_weights(training_client, model_package_arn)
         ft_sampling_client = training_client.create_sampling_client(model_package_arn=model_package_arn)
         print("Running fine-tuned model inference...")
         for i, sample in enumerate(samples):

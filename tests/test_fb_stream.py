@@ -179,5 +179,88 @@ class StreamedCollectorTest(unittest.TestCase):
                          [0.0, 1.0, 2.0, 3.0])                   # return: prompt order
 
 
+class ByteBudgetTest(unittest.TestCase):
+    """A sub-batch must stay under the service's 11 MB DatumList limit.
+
+    Regression for a service run (2026-12-13): --fb_stream_chunks splits by group COUNT, so
+    as responses lengthened (response_tokens_p50 4,658 -> 8,555 over eleven
+    steps) a sub-batch crossed the limit and the run died with
+    ``ValidationException: DatumList serialized size 11.19MB exceeds the maximum
+    allowed 11MB per request``. The SDK's own chunker did not save it: it
+    budgets on an estimate charging 10 bytes per value, ~1.25x low for RL datums
+    carrying two full-precision float arrays per position.
+    """
+
+    def test_oversized_sub_batch_is_split_and_every_request_fits(self):
+        from training_sessions_cookbook.rl.loops import (
+            _datum_bytes, _split_by_byte_budget,
+        )
+        from training_sessions_cookbook.service.datum import make_datum
+
+        datums = [
+            make_datum(
+                list(range(8000)), list(range(1, 8001)), [1.0] * 8000,
+                logprobs=[-0.4638372858 - i * 1e-7 for i in range(8000)],
+                advantages=[0.1465738291 + i * 1e-7 for i in range(8000)],
+            )
+            for _ in range(32)
+        ]
+        total = sum(_datum_bytes(d) for d in datums)
+        self.assertGreater(total, 11_000_000,
+                           "fixture must exceed the limit to be a regression test")
+
+        requests = list(_split_by_byte_budget(datums, 8_000_000))
+
+        self.assertGreater(len(requests), 1, "oversized batch must be split")
+        for req in requests:
+            size = sum(_datum_bytes(d) for d in req)
+            self.assertLessEqual(size, 11_000_000,
+                                 f"request of {size} B would be rejected")
+        # Nothing dropped, duplicated or reordered: the accumulated gradient
+        # must equal what one monolithic request would have produced.
+        self.assertEqual([id(d) for r in requests for d in r],
+                         [id(d) for d in datums])
+
+    def test_single_datum_over_budget_is_sent_alone_not_dropped(self):
+        from training_sessions_cookbook.rl.loops import _split_by_byte_budget
+
+        big, small = {"x": "a" * 5000}, {"x": "b"}
+        requests = list(_split_by_byte_budget([big, small, big], 1000))
+        self.assertEqual(requests, [[big], [small], [big]])
+
+    def test_zero_budget_disables_splitting(self):
+        from training_sessions_cookbook.rl.loops import _split_by_byte_budget
+
+        datums = [{"x": "a" * 5000} for _ in range(5)]
+        self.assertEqual(list(_split_by_byte_budget(datums, 0)), [datums])
+
+    def test_streamer_submits_each_split_request(self):
+        """The split must reach the backend as separate fb submissions."""
+        import json as _json
+
+        class _BigDatumBackend(_StreamBackend):
+            def build_datum(self, t, *, temperature):
+                return {"pad": "x" * 400}
+
+        class _ArgsSmallBudget(_Args):
+            max_fb_request_bytes = 1000   # ~2 of the ~415-byte datums per request
+
+        backend = _BigDatumBackend()
+        streamer = _FbStreamer(backend, _ArgsSmallBudget(), n_groups=1, chunks=1)
+
+        async def run():
+            await streamer.on_group(_group([1.0, 0.0, 1.0, 0.0, 1.0, 0.0]))
+            await streamer.flush()
+
+        asyncio.run(run())
+
+        self.assertGreater(len(backend.submitted), 1,
+                           "six ~415-byte datums must not ride in one 1 kB request")
+        self.assertEqual(sum(len(s) for s in backend.submitted), 6)
+        for req in backend.submitted:
+            # Each request is at most the budget plus the one datum that tripped it.
+            self.assertLessEqual(len(_json.dumps(req)), 1000 + 500)
+
+
 if __name__ == "__main__":
     unittest.main()

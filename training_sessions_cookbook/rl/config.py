@@ -35,6 +35,7 @@ DEFAULTS: dict[str, Any] = {
     "adam_epsilon": 1e-8,
     "advantage_mode": "grouped",
     "answer_format": "hash",
+    "backend": "service",
     "clip_high_threshold": None,
     "clip_low_threshold": None,
     "code_timeout": 10,
@@ -42,6 +43,11 @@ DEFAULTS: dict[str, Any] = {
     "dataset_path": None,
     "env_type": "gsm8k",
     "format_coef": 0.1,
+    "ifeval_constraints": "all",
+    "ifeval_reward": "strict",
+    "ifeval_train_dataset": "allenai/IF_multi_constraints_upto5",
+    "ifeval_val": "none",
+    "init_from_checkpoint": None,
     "kl_coef": 0.0,
     "log_every": 10,
     "max_budget_usd": None,
@@ -49,10 +55,24 @@ DEFAULTS: dict[str, Any] = {
     "max_prompts": None,
     "max_steps_off_policy": 0,
     "max_tokens": 2048,
+    #: Ceiling on ONE forward_backward request's serialized DatumList, in bytes,
+    #: so a sub-batch cannot outgrow the service's 11 MB limit as responses
+    #: lengthen during training. Kept under the SDK's own 10 MB chunk budget as
+    #: well, because that budget is applied to an estimate that runs ~1.25x low
+    #: on RL datums (see _split_by_byte_budget in loops.py). 0 disables the
+    #: split. Gradient accumulation makes it invisible to the math.
+    "max_fb_request_bytes": 8_000_000,
     "max_trajectory_tokens": 32768,
+    #: Merge a multi-turn episode's turns into one training sequence when each turn's
+    #: observation extends the previous one by appending (see rl_datum_fields_merged).
+    #: Off by default: it changes nothing for single-turn envs and everything for agentic ones.
+    "merge_turns": False,
     "mlflow_traces_per_step": 0,
     "fb_stream_chunks": 4,
     "pilot_samples": 0,
+    # Groups whose advantage stage (OPD teacher scoring) may run at once in the
+    # streamed loop. 0 = one at a time (the historical behaviour).
+    "advantage_concurrency": 0,
     "num_rollout_workers": 4,
     "record_trajectories": False,
     "region": "us-west-2",
@@ -63,6 +83,9 @@ DEFAULTS: dict[str, Any] = {
     "stale_policy": "drop",
     "stop": None,
     "task_offset": 0,
+    #: Reward that replaces the grade of a response the sampler cut at --max_tokens. None = off,
+    #: which grades a truncated response on whatever text came back. Honoured by math and ifeval.
+    "truncation_reward": None,
     "top_k": None,
     "top_p": None,
     "training_session_name": None,
@@ -70,6 +93,13 @@ DEFAULTS: dict[str, Any] = {
     "val_code_split": "none",
     "val_dataset_path": None,
     "val_max_prompts": None,
+    "val_temperature": None,
+    "val_top_p": None,
+    "val_samples_per_prompt": 1,
+    #: Score a validation sample that hit --max_tokens as 0 instead of grading its partial
+    #: text. A truncated reasoning response has no answer, and grading it anyway credits
+    #: "contains X" constraints the reasoning satisfies by accident (IFEval, 2026-11-19).
+    "val_truncated_zero": True,
     "warmup_steps": 0,
 }
 

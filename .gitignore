@@ -18,6 +18,10 @@ docs/
 # Claude Code agent worktree scratch.
 .claude/
 
+# Prepared datasets (regenerate with tools/prepare_*.py; tens of MB each).
+data/
+
 # Local-only experiment outputs (not part of the public cookbook).
 results/rl_gsm8k_3way_comparison/
 results/rl_rlfd_seqrl_smoke/
+local/

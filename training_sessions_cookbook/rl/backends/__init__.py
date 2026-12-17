@@ -8,6 +8,8 @@ The concrete backend:
 
 The backend module is imported lazily inside :func:`make_backend` so building the
 CLI (or running SDK-free tests) never requires the sagemaker-train SDK to be installed.
+Add another backend by implementing the protocol in ``base.py`` and giving it a
+name here.
 
 ``make_backend(name, args)`` is the single entry point ``main()`` uses.
 """
