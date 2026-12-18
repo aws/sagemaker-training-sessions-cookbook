@@ -8,21 +8,28 @@ per-token log-probs. Each run:
 1. **Reference pass, once, before the first ``optim_step``.** Until its first
    update the trainer *is* the reference model: the base model, because a
    fresh LoRA adapter starts at zero. For every batch the run will use (train
-   and eval), the pairs
-   are packed without ``ref_log_prob`` and sent in one ``forward(loss_fn=
-   "dpo_sigmoid", loss_fn_config={"beta": beta, "reference_free": True})``;
-   the returned log-probs are split per pair and attached as ``ref_log_prob``.
-   The values are cached to ``{run_folder}/dpo_reference.npz``: after the
-   first update the trainer can't score them again, so ``--resume`` needs
-   that file.
-2. **Each step:** pack the batch, submit ``forward_backward(loss_fn=
+   and eval), the pairs are packed without ``ref_log_prob`` and sent in
+   ``forward(loss_fn="dpo_sigmoid", loss_fn_config={"beta": beta,
+   "reference_free": True})``; the returned log-probs are split per pair and
+   attached as ``ref_log_prob``. The values are cached to
+   ``{run_folder}/dpo_reference.npz``: after the first update the trainer
+   can't score them again, so ``--resume`` needs that file.
+2. **Baseline:** one held-out ``forward`` before the first update, logged as
+   the ``pre_training_baseline`` record (``--eval_at_start``).
+3. **Each step:** pack the batch, submit ``forward_backward(loss_fn=
    "dpo_sigmoid")`` and ``optim_step`` back to back, then await both.
-3. **Every ``--eval_every`` steps:** ``forward(loss_fn="dpo_sigmoid")`` on the
+4. **Every ``--eval_every`` steps:** ``forward(loss_fn="dpo_sigmoid")`` on the
    held-out pairs, logged as ``dpo/eval_*``.
 
-At step 0 the policy equals the reference, so ``dpo/loss`` should be ln 2.
-The run logs ``check/initial_loss_gap_from_ln2`` and warns when the gap
-exceeds ``--initial_loss_tolerance``; ``--strict_checks`` stops the run instead.
+Every call of a batch (its reference forward, its training call, its eval
+forward) goes out in the same request groups (:func:`request_groups`), so each
+pair's reference comes from a request with the same pairs as the one it trains
+in.
+
+Before the first update the policy equals the reference, so with a reference
+and no SFT term every DPO loss should be ln 2. The run checks the baseline's
+``dpo/eval_loss`` and the first trained step's ``dpo/loss`` and warns when a
+gap exceeds its tolerance; ``--strict_checks`` stops the run instead.
 """
 
 from __future__ import annotations
@@ -33,6 +40,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 import zipfile
 from collections import Counter
@@ -56,14 +64,15 @@ from training_sessions_cookbook.service.session_watchdog import NullWatchdog, Se
 
 from .dpo import (
     LOSS_METRIC,
+    REF_KEY,
     check_first_step_improvement,
     check_initial_loss,
+    combine_request_metrics,
     dpo_metrics,
     expand_reference,
     expects_ln2_at_start,
     initial_loss_gap,
     loss_fn_config,
-    other_metrics,
     pack_pair,
     pair_reference,
     validate_loss_settings,
@@ -133,8 +142,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dataset_path", type=str, default="HuggingFaceH4/ultrafeedback_binarized",
                         help="HuggingFace dataset, or a local .jsonl with prompt/chosen/rejected.")
     parser.add_argument("--dataset_revision", type=str, default=None,
-                        help="Commit (or tag) of a HuggingFace dataset to load, so a hub update "
-                             "can't change the rows. Ignored for a local .jsonl.")
+                        help="Commit (or tag) of a HuggingFace hub dataset to load, so a hub "
+                             "update can't change the rows. Ignored, with a warning, for a "
+                             "local path (a .jsonl file or a dataset folder).")
     parser.add_argument("--train_split", type=str, default=None)
     parser.add_argument("--eval_split", type=str, default=None)
     parser.add_argument("--batch_size", type=int, default=64, help="Preference pairs per step.")
@@ -157,12 +167,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sft_weight", type=float, default=0.0,
                         help="Adds sft_weight x the chosen side's mean NLL to the loss; >= 0.")
 
-    # Step-0 checks
+    # Checks before the first update
     parser.add_argument("--initial_loss_tolerance", type=float, default=0.05,
-                        help="Warn when step 0's dpo/loss is further than this from ln 2.")
+                        help="Warn when the first trained step's dpo/loss is further than this "
+                             "from ln 2 (with a reference and no SFT term).")
     parser.add_argument("--check_first_step", action="store_true",
-                        help="After step 0's update, re-run step 0's batch forward-only and "
-                             "check the loss dropped (one extra forward pass).")
+                        help="After the first trained step's update, re-run its batch "
+                             "forward-only and check the loss dropped (one extra forward pass).")
     parser.add_argument("--min_first_step_improvement", type=float, default=1e-4)
     parser.add_argument("--eval_at_start", action=argparse.BooleanOptionalAction, default=True,
                         help="Run one held-out pass before the first update, as a baseline "
@@ -170,11 +181,12 @@ def build_parser() -> argparse.ArgumentParser:
                              "--eval_every > 0 and there are eval pairs.")
     parser.add_argument("--initial_eval_loss_tolerance", type=float, default=1e-3,
                         help="Warn when the baseline's dpo/eval_loss is further than this from "
-                             "ln 2. It reuses the reference pass's eval calls, so the gap "
+                             "ln 2 (with a reference and no SFT term). It sends the eval pairs "
+                             "in the requests the reference pass scored them in, so the gap "
                              "should be numerical noise only.")
     parser.add_argument("--strict_checks", action="store_true",
-                        help="Stop the run when a step-0 or baseline check fails, instead of "
-                             "warning.")
+                        help="Stop the run when a check before the first update (the baseline "
+                             "or the first trained step) fails, instead of warning.")
 
     # Training
     parser.add_argument("--learning_rate", type=float, default=5e-6)
@@ -228,7 +240,8 @@ def parse_args(argv=None):
 PairRef = tuple[np.ndarray, np.ndarray]
 
 # Bumped when the cache's meaning changes, so an older cache is never reused.
-REFERENCE_CACHE_VERSION = "dpo-trainer-reference-v1"
+# v2: each batch is scored in request groups (:func:`request_groups`).
+REFERENCE_CACHE_VERSION = "dpo-trainer-reference-v2"
 
 
 def reference_loss_fn_config(beta: float) -> dict[str, Any]:
@@ -240,22 +253,93 @@ def _input_length(datum: dict) -> int:
     return sum(len(c["tokens"]) for c in datum["modelInput"]["chunks"])
 
 
+# === Request groups ==================================================
+#
+# The SDK sends one call as several requests when its estimated payload passes
+# 10,000,000 bytes (10 bytes per token or value) or 1,024 datums. A training
+# datum carries ref_log_prob and a reference datum doesn't, so left to the SDK
+# the same pairs would be cut at different points for the two calls. The recipe
+# cuts each batch itself, into groups below both limits, and sends every call of
+# a batch one group at a time, with the same groups.
+
+MAX_REQUEST_PAIRS = 1024
+# Below the SDK's 10,000,000, so an estimate that differs a little from the
+# SDK's can't make it cut a group again.
+MAX_REQUEST_ESTIMATED_BYTES = 8_000_000
+
+
+def _estimated_bytes(datum: dict, *, with_reference: bool) -> int:
+    """The SDK's size estimate of ``datum`` (10 bytes per token or value), plus a ``ref_log_prob`` row."""
+    values = _input_length(datum)
+    inputs = datum.get("lossFnInputs") or {}
+    for tensor in inputs.values():
+        data = tensor.get("data") if isinstance(tensor, dict) else None
+        if isinstance(data, list):
+            values += len(data)
+    if with_reference and REF_KEY not in inputs:
+        values += _input_length(datum)  # one reference value per target token
+    return 10 * values
+
+
+def _group_datums(datums: list[dict], *, with_reference: bool) -> list[list[int]]:
+    groups: list[list[int]] = []
+    current: list[int] = []
+    size = 0
+    for i, datum in enumerate(datums):
+        n = _estimated_bytes(datum, with_reference=with_reference)
+        if current and (size + n > MAX_REQUEST_ESTIMATED_BYTES or len(current) >= MAX_REQUEST_PAIRS):
+            groups.append(current)
+            current, size = [], 0
+        current.append(i)
+        size += n
+    if current:
+        groups.append(current)
+    return groups
+
+
+def request_groups(batch: list[DpoPair], *, with_reference: bool) -> list[list[int]]:
+    """The pair indices of each request a call on ``batch`` sends, in order.
+
+    Computed from the pairs' lengths alone, so the reference forward, the
+    training call and the eval forward of a batch use the same groups. Each
+    group stays within :data:`MAX_REQUEST_PAIRS` and
+    :data:`MAX_REQUEST_ESTIMATED_BYTES` as the training call sends it
+    (``with_reference``: its datums carry ``ref_log_prob``), so the SDK sends
+    each group as one request. A pair larger than the byte limit goes alone.
+    """
+    datums = [pack_pair(*pair.sides()) for pair in batch]
+    return _group_datums(datums, with_reference=with_reference)
+
+
+def _request_label(what: str, g: int, n: int) -> str:
+    return what if n == 1 else f"{what}, request {g + 1}/{n}"
+
+
 async def reference_for_batch(training_client, batch: list[DpoPair], *, beta, sdk, watchdog,
                               what: str = "reference") -> list[PairRef | None]:
-    """Score one batch's reference with one trainer ``forward``; ``None`` for a pair that can't be sent.
+    """Score one batch's reference on the trainer; ``None`` for a pair that can't be sent.
 
-    Must run before the first ``optim_step``: only then do the trainer's
-    weights equal the reference model's.
+    One ``forward`` per request group (:func:`request_groups`), all submitted,
+    then awaited in order. Must run before the first ``optim_step``: only then
+    do the trainer's weights equal the reference model's.
     """
     if not batch:
         return []
     sides = [pair.sides() for pair in batch]
     datums = [pack_pair(chosen, rejected) for chosen, rejected in sides]
-    op = await training_client.forward_async(
-        datums, loss_fn=sdk.dpo_loss, loss_fn_config=reference_loss_fn_config(beta))
-    result = await watchdog.guard(op.result_async(), what=what)
-    rows = forward_logprob_rows(getattr(result, "loss_fn_outputs", None),
-                                [_input_length(d) for d in datums])
+    groups = _group_datums(datums, with_reference=True)
+    ops = []
+    for group in groups:
+        ops.append(await training_client.forward_async(
+            [datums[i] for i in group], loss_fn=sdk.dpo_loss,
+            loss_fn_config=reference_loss_fn_config(beta)))
+    rows: list[Any] = [None] * len(datums)
+    for g, (group, op) in enumerate(zip(groups, ops)):
+        result = await watchdog.guard(op.result_async(), what=_request_label(what, g, len(groups)))
+        group_rows = forward_logprob_rows(getattr(result, "loss_fn_outputs", None),
+                                          [_input_length(datums[i]) for i in group])
+        for i, row in zip(group, group_rows):
+            rows[i] = row
     out: list[PairRef | None] = []
     for (chosen, rejected), row in zip(sides, rows):
         ref = pair_reference(row, chosen, rejected)
@@ -283,7 +367,17 @@ def reference_identity(args, tokenizer) -> dict[str, str]:
         "version": REFERENCE_CACHE_VERSION,
         "base_model_arn": str(args.base_model_arn),
         "tokenizer": str(getattr(tokenizer, "name_or_path", None) or type(tokenizer).__name__),
+        "request_limits": f"{MAX_REQUEST_PAIRS} pairs, {MAX_REQUEST_ESTIMATED_BYTES} bytes",
     }
+
+
+# A model ARN that ends in a version, such as .../huggingface-vlm-qwen3-6-27b/1.23.0.
+_VERSIONED_ARN = re.compile(r"/\d+(\.\d+)*$")
+
+
+def _pins_model_version(base_model_arn) -> bool:
+    """Whether ``--base_model_arn`` names one model version (its last segment is a version)."""
+    return bool(_VERSIONED_ARN.search(str(base_model_arn)))
 
 
 def reference_cache_key(batches: list[list[DpoPair]], identity: dict[str, str]) -> str:
@@ -341,14 +435,18 @@ _NO_RESCORE = (
 )
 
 
+def _missing_cache_message(path: str) -> str:
+    return (
+        f"--resume needs the reference log-probs this run cached before its first step, "
+        f"in {path}, and that file is missing. {_NO_RESCORE} Restore the file, or start a "
+        f"new run without --resume."
+    )
+
+
 def load_reference_cache(path: str, split: str, key: str) -> list[list[PairRef | None]]:
     """Per-batch refs of ``split``; raises :class:`ReferenceCacheError` when missing or not matching ``key``."""
     if not os.path.exists(path):
-        raise ReferenceCacheError(
-            f"--resume needs the reference log-probs this run cached before its first step, "
-            f"in {path}, and that file is missing. {_NO_RESCORE} Restore the file, or start a "
-            f"new run without --resume."
-        )
+        raise ReferenceCacheError(_missing_cache_message(path))
     with np.load(path, allow_pickle=False) as data:
         if f"{split}_key" not in data or str(data[f"{split}_key"]) != key:
             raise ReferenceCacheError(
@@ -384,7 +482,8 @@ async def prepare_reference(args, training_client, tokenizer, *, sdk, used_batch
     ``resuming`` means a checkpoint was loaded, so the trainer has already been
     updated: the cache is then the only source, and its absence stops the run.
     A new run scores each split, unless the cache already holds that split for
-    the same pairs; the train split is saved as soon as it is scored.
+    the same pairs and ``--base_model_arn`` pins a model version; the train
+    split is saved as soon as it is scored.
     """
     identity = reference_identity(args, tokenizer)
     cache_path = _reference_cache_path(run_folder)
@@ -402,9 +501,15 @@ async def prepare_reference(args, training_client, tokenizer, *, sdk, used_batch
 
     # No update has happened yet, so the trainer is the base model, and a split an
     # earlier attempt in this folder already scored (same key: same pairs, batches,
-    # model and tokenizer) is reused instead of scored again.
+    # model and tokenizer) is reused instead of scored again. Only when the ARN pins
+    # a model version: an unversioned ARN can resolve to a newer model than the one
+    # the cache was scored on, under the same key.
     reused: dict[str, list[list[PairRef | None]]] = {}
-    for split, key in (("train", train_key), ("eval", eval_key)):
+    reusable = _pins_model_version(args.base_model_arn)
+    if not reusable and os.path.exists(cache_path):
+        logger.info("Not reusing %s: --base_model_arn names no model version, so the model may "
+                    "differ from the one the cache was scored on", cache_path)
+    for split, key in (("train", train_key), ("eval", eval_key)) if reusable else ():
         try:
             reused[split] = load_reference_cache(cache_path, split, key)
         except (ReferenceCacheError, OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
@@ -437,74 +542,111 @@ async def prepare_reference(args, training_client, tokenizer, *, sdk, used_batch
 # === Packing a step ==================================================
 
 
-def pack_batch(batch: list[DpoPair], refs: list[PairRef | None] | None) -> tuple[list[dict], dict]:
-    """Pack a batch into datums; ``refs=None`` for a reference-free run.
+def pack_groups(batch: list[DpoPair], refs: list[PairRef | None] | None) -> tuple[list[list[dict]], dict]:
+    """Pack a batch into datums, one list per request group; ``refs=None`` for a reference-free run.
 
-    Returns the datums and the client's own counts (``data/*``). The client
-    counts pairs itself because a request the SDK splits reports
-    ``dpo/num_pairs`` per part, and SDK releases differ in how they combine it.
+    The groups are :func:`request_groups` of the whole batch, the ones the
+    reference pass scored it in, minus the pairs left out here (a pair whose
+    reference the service would refuse), so the other pairs keep their
+    requests. Returns the groups and the client's own counts (``data/*``):
+    each request reports only its own ``dpo/num_pairs``.
     """
-    datums: list[dict] = []
+    groups: list[list[dict]] = []
     no_reference = 0
-    for i, pair in enumerate(batch):
-        chosen, rejected = pair.sides()
-        if refs is None:
-            datums.append(pack_pair(chosen, rejected))
-            continue
-        ref = refs[i]
-        if ref is None:
-            no_reference += 1
-            continue
-        datums.append(pack_pair(chosen, rejected, expand_reference(chosen, ref[0].tolist()),
-                                expand_reference(rejected, ref[1].tolist())))
-    lengths = [len(d["modelInput"]["chunks"][0]["tokens"]) for d in datums]
+    for group in request_groups(batch, with_reference=refs is not None):
+        datums: list[dict] = []
+        for i in group:
+            chosen, rejected = batch[i].sides()
+            if refs is None:
+                datums.append(pack_pair(chosen, rejected))
+                continue
+            ref = refs[i]
+            if ref is None:
+                no_reference += 1
+                continue
+            datums.append(pack_pair(chosen, rejected, expand_reference(chosen, ref[0].tolist()),
+                                    expand_reference(rejected, ref[1].tolist())))
+        if datums:
+            groups.append(datums)
+    lengths = [_input_length(d) for g in groups for d in g]
     counts = {
-        "data/num_pairs": len(datums),
+        "data/num_pairs": len(lengths),
         "data/num_dropped_no_finite_reference": no_reference,
         "data/longest_packed_row": (max(lengths) + 1) if lengths else 0,
         "data/num_tokens": sum(lengths),
+        "data/num_requests": len(groups),
     }
-    return datums, counts
+    return groups, counts
+
+
+def pack_batch(batch: list[DpoPair], refs: list[PairRef | None] | None) -> tuple[list[dict], dict]:
+    """:func:`pack_groups` with the groups joined into one list of datums."""
+    groups, counts = pack_groups(batch, refs)
+    return [d for g in groups for d in g], counts
 
 
 # === Service calls ===================================================
 
 
-async def _dpo_step(training_client, datums, *, loss_cfg, adam_params, sdk, watchdog) -> dict:
-    """One step: ``forward_backward`` and ``optim_step`` submitted back to back, then awaited."""
-    fb_op = await training_client.forward_backward_async(
-        datums, loss_fn=sdk.dpo_loss, loss_fn_config=loss_cfg)
+async def _dpo_step(training_client, groups, *, loss_cfg, adam_params, sdk, watchdog) -> dict:
+    """One step: a ``forward_backward`` per request group, then ``optim_step``, all submitted, then awaited.
+
+    The service adds the groups' gradients and divides by the step's total
+    pair count at ``optim_step``, so the update is the same as one request.
+    """
+    fb_ops = []
+    for datums in groups:
+        fb_ops.append(await training_client.forward_backward_async(
+            datums, loss_fn=sdk.dpo_loss, loss_fn_config=loss_cfg))
     opt_op = await training_client.optim_step_async(adam_params)
-    fb_result = await watchdog.guard(fb_op.result_async(), what="forward_backward")
+    parts = []
+    for g, (datums, op) in enumerate(zip(groups, fb_ops)):
+        result = await watchdog.guard(op.result_async(),
+                                      what=_request_label("forward_backward", g, len(groups)))
+        fb_metrics = getattr(result, "metrics", None) or {}
+        if LOSS_METRIC not in dpo_metrics(fb_metrics):
+            raise RuntimeError(
+                f"forward_backward with loss_fn='dpo_sigmoid' returned no '{LOSS_METRIC}' metric "
+                f"(got keys {sorted(fb_metrics)}). The service did not run the DPO loss for this "
+                "model."
+            )
+        parts.append((fb_metrics, len(datums)))
     opt_result = await watchdog.guard(opt_op.result_async(), what="optim_step")
 
-    fb_metrics = getattr(fb_result, "metrics", None) or {}
-    metrics = dpo_metrics(fb_metrics)
-    if LOSS_METRIC not in metrics:
-        raise RuntimeError(
-            f"forward_backward with loss_fn='dpo_sigmoid' returned no '{LOSS_METRIC}' metric "
-            f"(got keys {sorted(fb_metrics)}). The service did not run the DPO loss for this model."
-        )
-    metrics.update({f"train/{k}": v for k, v in other_metrics(fb_metrics).items()})
-    metrics.update({f"train/{k}": v for k, v in
-                    other_metrics(getattr(opt_result, "metrics", None)).items()})
+    metrics, others = combine_request_metrics(parts)
+    metrics.update({f"train/{k}": v for k, v in others.items()})
+    _, opt_metrics = combine_request_metrics([(getattr(opt_result, "metrics", None), 1)])
+    metrics.update({f"train/{k}": v for k, v in opt_metrics.items()})
     return metrics
 
 
-async def _forward_metrics(training_client, datums, *, loss_cfg, sdk, watchdog, what) -> dict:
-    op = await training_client.forward_async(datums, loss_fn=sdk.dpo_loss, loss_fn_config=loss_cfg)
-    result = await watchdog.guard(op.result_async(), what=what)
-    return dpo_metrics(getattr(result, "metrics", None))
+async def _forward_metrics(training_client, groups, *, loss_cfg, sdk, watchdog, what) -> dict:
+    """``dpo/*`` metrics of a ``forward`` over one batch's request groups, combined across them.
+
+    Empty when any request returns no ``dpo/loss``.
+    """
+    ops = []
+    for datums in groups:
+        ops.append(await training_client.forward_async(datums, loss_fn=sdk.dpo_loss,
+                                                       loss_fn_config=loss_cfg))
+    parts = []
+    for g, (datums, op) in enumerate(zip(groups, ops)):
+        result = await watchdog.guard(op.result_async(), what=_request_label(what, g, len(groups)))
+        parts.append((dpo_metrics(getattr(result, "metrics", None)), len(datums)))
+    # Every request is awaited first; a loss over only some of them would describe part of the batch.
+    if not parts or any(LOSS_METRIC not in metrics for metrics, _ in parts):
+        return {}
+    return combine_request_metrics(parts)[0]
 
 
 async def _evaluate(training_client, eval_batches, eval_refs, *, loss_cfg, sdk, watchdog) -> dict:
     """Held-out ``dpo/eval_*`` metrics: forward-only, pair-weighted across eval batches."""
-    packed = [pack_batch(b, None if eval_refs is None else eval_refs[i])
+    packed = [pack_groups(b, None if eval_refs is None else eval_refs[i])
               for i, b in enumerate(eval_batches)]
-    packed = [(datums, counts) for datums, counts in packed if datums]
+    packed = [(groups, counts) for groups, counts in packed if groups]
     parts = []
-    for i, (datums, counts) in enumerate(packed):
-        m = await _forward_metrics(training_client, datums, loss_cfg=loss_cfg, sdk=sdk,
+    for i, (groups, counts) in enumerate(packed):
+        m = await _forward_metrics(training_client, groups, loss_cfg=loss_cfg, sdk=sdk,
                                    watchdog=watchdog, what=f"eval forward ({i + 1}/{len(packed)})")
         if LOSS_METRIC in m:
             parts.append((m, counts["data/num_pairs"]))
@@ -519,20 +661,25 @@ async def _baseline_eval(args, runlog, training_client, eval_batches, eval_refs,
                          watchdog) -> list[str]:
     """Held-out pass before the first update, logged as the ``pre_training_baseline`` record.
 
-    It sends the same eval batches as the reference pass, so with a reference
-    model and no SFT term its ``dpo/eval_loss`` is ln 2 up to numerical noise.
-    Returns failure messages.
+    It sends the eval pairs in the requests the reference pass scored them in,
+    so with a reference model and no SFT term its ``dpo/eval_loss`` is ln 2 up
+    to numerical noise. Returns failure messages.
     """
     metrics = await _evaluate(training_client, eval_batches, eval_refs, loss_cfg=loss_cfg, sdk=sdk,
                               watchdog=watchdog)
     record: dict[str, Any] = {"step": 0, "phase": "pre_training_baseline", **metrics}
     failures: list[str] = []
     loss = metrics.get("dpo/eval_loss")
-    if loss is not None and expects_ln2_at_start(args.reference_free, args.sft_weight):
-        record["check/initial_eval_loss_gap_from_ln2"] = initial_loss_gap(loss)
-        message = check_initial_loss(loss, args.initial_eval_loss_tolerance,
-                                     what="Baseline check: dpo/eval_loss",
-                                     flag="--initial_eval_loss_tolerance")
+    if expects_ln2_at_start(args.reference_free, args.sft_weight):
+        if loss is None:
+            message = ("Baseline check: no dpo/eval_loss (no eval pair could be sent, or the eval "
+                       "forward returned none), so the ln 2 check before the first update "
+                       "couldn't run.")
+        else:
+            record["check/initial_eval_loss_gap_from_ln2"] = initial_loss_gap(loss)
+            message = check_initial_loss(loss, args.initial_eval_loss_tolerance,
+                                         what="Baseline check: dpo/eval_loss",
+                                         flag="--initial_eval_loss_tolerance")
         if message:
             failures.append(message)
             logger.warning(message)
@@ -545,9 +692,9 @@ async def _baseline_eval(args, runlog, training_client, eval_batches, eval_refs,
     return failures
 
 
-async def _step0_checks(args, training_client, datums, step_metrics, *, loss_cfg, sdk,
+async def _step0_checks(args, training_client, groups, step_metrics, *, loss_cfg, sdk,
                         watchdog) -> list[str]:
-    """Run the step-0 checks, add their ``check/*`` metrics, and return failure messages."""
+    """Run the first trained step's checks, add their ``check/*`` metrics, and return failure messages."""
     failures: list[str] = []
     loss = step_metrics[LOSS_METRIC]
     if expects_ln2_at_start(args.reference_free, args.sft_weight):
@@ -557,7 +704,7 @@ async def _step0_checks(args, training_client, datums, step_metrics, *, loss_cfg
             failures.append(message)
             logger.warning(message)
     if args.check_first_step:
-        after = (await _forward_metrics(training_client, datums, loss_cfg=loss_cfg, sdk=sdk,
+        after = (await _forward_metrics(training_client, groups, loss_cfg=loss_cfg, sdk=sdk,
                                         watchdog=watchdog, what="first-step check forward")
                  ).get(LOSS_METRIC)
         if after is None:
@@ -617,6 +764,10 @@ async def run_async(args, *, train_batches=None, eval_batches=None) -> None:
             resume_record = checkpoint_utils.get_last_checkpoint(runlog.run_folder)
             if resume_record is None:
                 logger.info("--resume: no checkpoint found; starting fresh")
+            elif not args.reference_free and not os.path.exists(
+                    _reference_cache_path(runlog.run_folder)):
+                # Checked before a session opens: without the cache the run can't continue.
+                raise SystemExit(_missing_cache_message(_reference_cache_path(runlog.run_folder)))
 
         svc, training_client, tokenizer = await asyncio.to_thread(
             open_session,
@@ -673,6 +824,21 @@ async def _train(args, runlog, svc, training_client, tokenizer, *, sdk,
             "prompt/chosen/rejected columns and --max_length."
         )
 
+    # --- Step budget ----------------------------------------------------
+    total_steps = n_batches * args.num_epochs
+    if args.max_steps is not None:
+        total_steps = min(total_steps, args.max_steps)
+    used_batches = train_batches[:min(n_batches, total_steps)]
+
+    if (resume_record is not None and resume_record.final and resume_record.step is not None
+            and int(resume_record.step) + 1 >= total_steps):
+        # A finished run with no steps left: don't save a second final checkpoint.
+        # With a higher --num_epochs there are steps left, and the run continues.
+        logger.info("--resume: the final checkpoint is at step %d of %d, so the run already "
+                    "finished; nothing to train", int(resume_record.step) + 1, total_steps)
+        svc.delete_session(training_client.training_session_name, stop_if_active=True)
+        return
+
     if callable(eval_batches):
         eval_batches = eval_batches(tokenizer)
     if eval_batches is None:
@@ -686,12 +852,6 @@ async def _train(args, runlog, svc, training_client, tokenizer, *, sdk,
             )
     logger.info("Dataset: %d train batches of up to %d pairs, %d eval batches",
                 n_batches, args.batch_size, len(eval_batches))
-
-    # --- Step budget ----------------------------------------------------
-    total_steps = n_batches * args.num_epochs
-    if args.max_steps is not None:
-        total_steps = min(total_steps, args.max_steps)
-    used_batches = train_batches[:min(n_batches, total_steps)]
 
     # --- Reference log-probs, on the trainer, before its first update ----
     train_refs = eval_refs = None
@@ -735,23 +895,23 @@ async def _train(args, runlog, svc, training_client, tokenizer, *, sdk,
             t0 = time.time()
             lr = learning_rate(args.learning_rate, step, total_steps=total_steps,
                                schedule=args.lr_schedule, warmup_steps=args.warmup_steps)
-            datums, counts = pack_batch(
+            groups, counts = pack_groups(
                 train_batches[batch_idx], None if train_refs is None else train_refs[batch_idx])
-            if not datums:
+            if not groups:
                 logger.warning("Step %d: no pair of batch %d can be sent; skipping it", step, batch_idx)
                 step += 1
                 continue
 
             adam = sdk.AdamParams(learning_rate=lr, beta1=args.adam_beta1,
                                   beta2=args.adam_beta2, eps=args.adam_eps)
-            step_metrics = await _dpo_step(training_client, datums, loss_cfg=loss_cfg,
+            step_metrics = await _dpo_step(training_client, groups, loss_cfg=loss_cfg,
                                            adam_params=adam, sdk=sdk, watchdog=watchdog)
 
             failures: list[str] = []
             if step0_checks_pending:
                 # The first step that trains, not step 0: a skipped batch 0 must not skip the checks.
                 step0_checks_pending = False
-                failures = await _step0_checks(args, training_client, datums, step_metrics,
+                failures = await _step0_checks(args, training_client, groups, step_metrics,
                                                loss_cfg=loss_cfg, sdk=sdk, watchdog=watchdog)
                 step_metrics.update({f"data/dropped/{k}": v for k, v in sorted(data_dropped.items())})
 

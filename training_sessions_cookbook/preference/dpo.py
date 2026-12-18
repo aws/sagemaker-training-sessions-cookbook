@@ -41,6 +41,9 @@ from training_sessions_cookbook.service import tensordata
 DPO_LOSS_FN = "dpo_sigmoid"
 BOUNDARY_KEY = "dpo_boundary_offset"
 REF_KEY = "ref_log_prob"
+# The service refuses a reference log-prob above this at a trained position: a
+# log-prob is at most 0, and the margin leaves room for float32 rounding.
+REF_LOG_PROB_MAX = 1e-4
 LOSS_METRIC = "dpo/loss"
 LN2 = math.log(2.0)
 # The largest finite float32. The service checks reference values as float32.
@@ -154,6 +157,11 @@ def _side_reference(values: Sequence[Any], weights: Sequence[float]) -> list[flo
     A value at a weight-0 position is not read by the loss, so a bad one there
     becomes 0.0. A weighted position needs a value that is finite as a float32,
     and the side's weighted sum must be too, or the service refuses the pair.
+
+    Raises ``RuntimeError`` for a value above :data:`REF_LOG_PROB_MAX` at a
+    weighted position. A log-prob is at most 0, so that means the forward's
+    output isn't laid out the way the recipe reads it, for every pair: dropping
+    the pairs one by one would quietly empty the dataset.
     """
     first = next((j for j, w in enumerate(weights) if w != 0), None)
     if first is None:
@@ -167,6 +175,13 @@ def _side_reference(values: Sequence[Any], weights: Sequence[float]) -> list[flo
             continue
         if not ok:
             return None
+        if float(value) > REF_LOG_PROB_MAX:
+            raise RuntimeError(
+                f"The reference forward returned a log-prob of {float(value)!r} at a trained "
+                f"position; a log-prob is at most 0 (the service refuses values above "
+                f"{REF_LOG_PROB_MAX:g}). The forward's output isn't laid out the way the recipe "
+                "reads it, so the run stops rather than train on wrong reference values."
+            )
         out.append(float(value))
         total += float(weight) * float(value)
     if not (math.isfinite(total) and abs(total) <= FLOAT32_MAX):
@@ -184,7 +199,8 @@ def pair_reference(
     of the packed pair, chosen side first. Returns ``(chosen, rejected)``, each
     holding the values from that side's first trained position on (the prompt
     before it is sent as 0.0, see :func:`expand_reference`), or ``None`` when
-    the service would refuse the pair's reference.
+    the service would refuse the pair's reference. Raises ``RuntimeError`` for a
+    positive reference value at a trained position (see :func:`_side_reference`).
     """
     b = len(chosen.targets)
     if len(row) != b + len(rejected.targets):
@@ -318,11 +334,46 @@ def weighted_mean_metrics(parts: Sequence[tuple[Mapping[str, float], int]]) -> d
     return out
 
 
-# === Step-0 checks ===================================================
+# Counts each request reports for its own part of the call, so a call's total is their sum.
+SUMMED_METRICS = frozenset({"global_token_num"})
+
+
+def combine_request_metrics(
+    parts: Sequence[tuple[Mapping[str, Any] | None, int]],
+) -> tuple[dict[str, float], dict[str, float]]:
+    """``(dpo/* metrics, other metrics)`` of one call the recipe sent as several requests.
+
+    ``parts`` is ``[(metrics, num_pairs), ...]`` in request order, with the
+    client's own pair counts. One part is returned as it is. For several,
+    ``dpo/*`` are pair-weighted means (``dpo/num_pairs`` summed, see
+    :func:`weighted_mean_metrics`); of the others, a ``grad_norm`` comes from the
+    last request, :data:`SUMMED_METRICS` are summed and the rest are
+    pair-weighted means, as the SDK combines a call it splits itself.
+    """
+    if len(parts) == 1:
+        metrics = parts[0][0]
+        return dpo_metrics(metrics), other_metrics(metrics)
+    dpo = weighted_mean_metrics([(dpo_metrics(m), n) for m, n in parts])
+    per_request = [(other_metrics(m), n) for m, n in parts]
+    others: dict[str, float] = {}
+    for key in dict.fromkeys(k for m, _ in per_request for k in m):
+        present = [(m[key], n) for m, n in per_request if key in m]
+        if key.endswith("grad_norm"):
+            if key in per_request[-1][0]:
+                others[key] = per_request[-1][0][key]
+        elif key in SUMMED_METRICS:
+            others[key] = sum(v for v, _ in present)
+        else:
+            weight = sum(n for _, n in present)
+            others[key] = sum(v * n for v, n in present) / weight if weight else present[-1][0]
+    return dpo, others
+
+
+# === Checks before the first update =================================
 
 
 def expects_ln2_at_start(reference_free: bool, sft_weight: float) -> bool:
-    """Step 0's ``dpo/loss`` is ln 2 only with a reference model and no SFT term."""
+    """A loss before the first update is ln 2 only with a reference model and no SFT term."""
     return not reference_free and sft_weight == 0
 
 
@@ -335,7 +386,7 @@ def check_initial_loss(
     loss: float,
     tolerance: float,
     *,
-    what: str = f"Step-0 check: {LOSS_METRIC}",
+    what: str = f"First trained step check: {LOSS_METRIC}",
     flag: str = "--initial_loss_tolerance",
 ) -> str | None:
     """A message when a loss before the first update is more than ``tolerance`` from ln 2, else ``None``.
@@ -359,11 +410,11 @@ def check_initial_loss(
 
 
 def check_first_step_improvement(before: float, after: float, min_improvement: float) -> str | None:
-    """A message when step 0's update did not lower the loss on step 0's batch, else ``None``."""
+    """A message when the first trained step's update did not lower the loss on its batch, else ``None``."""
     if before - after >= min_improvement:
         return None
     return (
-        f"First-step check: {LOSS_METRIC} on step 0's batch went from {before:.6f} to "
+        f"First-step check: {LOSS_METRIC} on the first trained step's batch went from {before:.6f} to "
         f"{after:.6f} after one update, a drop of {before - after:.6f}, less than "
         f"--min_first_step_improvement={min_improvement}."
     )

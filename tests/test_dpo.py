@@ -40,8 +40,12 @@ def _sides(prompt=PROMPT, chosen=CHOSEN, rejected=REJECTED):
 # === The service's request rules, restated as a fixture ===============
 #
 # Every rule's message starts with "Invalid DPO request:", as the service's do.
+# The rules follow the service's DPO request checks as of December 2026.
 
 ALLOWED_CONFIG_KEYS = {"beta", "label_smoothing", "reference_free", "sft_weight"}
+FLOAT32_MAX = 3.4028234663852886e38
+MAX_HALF_WEIGHT_SUM = 1e6   # each side's weights sum to at most this
+MAX_REF_LOG_PROB = 1e-4     # a reference log-prob above this at a weighted position is refused
 
 
 def _service_refusal(datums, config, row_token_limit=None):
@@ -102,10 +106,22 @@ def _service_refusal(datums, config, row_token_limit=None):
             return fail(f"Datum {i} empty rejected half")
         if tokens[: cw + 1] != tokens[b : b + rw + 1]:
             return fail(f"Datum {i} prompt mismatch")
+        targets = [int(t) for t in inputs["target_tokens"]["data"]]
+        if targets[: b - 1] != tokens[1:b] or targets[b:-1] != tokens[b + 1:]:
+            return fail(f"Datum {i} target shift")
+        for key in ("weights", "ref_log_prob") if has_ref[i] else ("weights",):
+            if inputs[key].get("dtype", "float32") != "float32":
+                return fail(f"Datum {i} {key} dtype")
+        if any(x > FLOAT32_MAX for x in w):
+            return fail(f"Datum {i} weights value")
+        if sum(w[:b]) > MAX_HALF_WEIGHT_SUM or sum(w[b:]) > MAX_HALF_WEIGHT_SUM:
+            return fail(f"Datum {i} weights sum")
         if has_ref[i] and not rf:
             ref = inputs["ref_log_prob"]["data"]
             if any(x != 0 and not math.isfinite(r) for r, x in zip(ref, w)):
                 return fail(f"Datum {i} ref_log_prob value")
+            if any(x != 0 and r > MAX_REF_LOG_PROB for r, x in zip(ref, w)):
+                return fail(f"Datum {i} ref_log_prob sign")
     return None
 
 
@@ -195,6 +211,46 @@ def test_row_too_long_matches_the_packed_row_rule():
     assert "packed row length" in _service_refusal(
         [packed], dpo.loss_fn_config(0.1, 0.0, True, 0.0), row_token_limit=9)
 
+
+def _mutated(change):
+    datum = dpo.pack_pair(*_sides(), [0, 0, -0.11, -0.12], [0, 0, -0.21, -0.22, -0.23])
+    change(datum["lossFnInputs"])
+    return datum
+
+
+def _set(key, index, value):
+    def change(inputs):
+        inputs[key]["data"][index] = value
+    return change
+
+
+def _set_dtype(key, dtype):
+    def change(inputs):
+        inputs[key]["dtype"] = dtype
+    return change
+
+
+@pytest.mark.parametrize("change, rule", [
+    (_set("target_tokens", 0, 9), "target shift"),
+    (_set_dtype("weights", "int64"), "weights dtype"),
+    (_set_dtype("ref_log_prob", "float64"), "ref_log_prob dtype"),
+    (_set("weights", 2, 1e39), "weights value"),
+    (_set("weights", 2, 2e6), "weights sum"),
+    (_set("ref_log_prob", 2, 0.5), "ref_log_prob sign"),
+])
+def test_the_service_rule_fixture_refuses_each_rule(change, rule):
+    assert _service_refusal([_mutated(lambda inputs: None)], CONFIG) is None
+    assert rule in _service_refusal([_mutated(change)], CONFIG)
+
+
+def test_a_positive_reference_value_at_a_trained_position_stops_the_run():
+    chosen, rejected = _sides()
+    row = [0.5, -0.1, -0.11, -0.12, -0.3, -0.4, -0.21, -0.22, -0.23]
+    # A prompt value isn't read by the loss, so a positive one there is fine.
+    assert dpo.pair_reference(row, chosen, rejected) is not None
+    row[3] = 0.5  # the chosen reply's second token
+    with pytest.raises(RuntimeError, match="a log-prob is at most 0"):
+        dpo.pair_reference(row, chosen, rejected)
 
 def test_filter_pairs_counts_by_reason():
     good = _sides()
@@ -531,7 +587,7 @@ def test_dpo_step_sends_the_loss_config_and_pipelines_optim_step():
     client = _MockTrainingClient(losses=[0.65])
     datums = _packed_batch()
     metrics = asyncio.run(dpo_train._dpo_step(
-        client, datums, loss_cfg=CONFIG, adam_params=_FakeAdamParams(learning_rate=1e-6),
+        client, [datums], loss_cfg=CONFIG, adam_params=_FakeAdamParams(learning_rate=1e-6),
         sdk=_FakeSdk(), watchdog=NullWatchdog()))
 
     sent, loss_fn, cfg = client.fb_calls[0]
@@ -557,7 +613,7 @@ def test_dpo_step_fails_clearly_without_dpo_metrics():
 
     with pytest.raises(RuntimeError, match="no 'dpo/loss'"):
         asyncio.run(dpo_train._dpo_step(
-            _NoDpo(), _packed_batch(), loss_cfg=CONFIG,
+            _NoDpo(), [_packed_batch()], loss_cfg=CONFIG,
             adam_params=_FakeAdamParams(learning_rate=1e-6), sdk=_FakeSdk(), watchdog=NullWatchdog()))
 
 
@@ -643,8 +699,9 @@ def test_run_scores_the_reference_on_the_trainer_before_any_update(tmp_path):
     assert "dpo/eval_loss" not in step0 and "dpo/eval_loss" in step1
 
 
-def _checkpoint(step):
-    return types.SimpleNamespace(step=step, name=f"step-{step}", state_path=f"arn:state/step-{step}")
+def _checkpoint(step, final=None):
+    return types.SimpleNamespace(step=step, name=f"step-{step}", state_path=f"arn:state/step-{step}",
+                                 final=final)
 
 
 def test_resume_reads_the_cache_and_makes_no_reference_call(tmp_path):
@@ -696,7 +753,7 @@ def test_step0_check_warns_by_default_and_strict_checks_stop_the_run(tmp_path):
     assert records[0]["check/initial_loss_gap_from_ln2"] == pytest.approx(1.5 - LN2)
 
     strict = _MockTrainingClient(losses=[1.5])
-    with pytest.raises(SystemExit, match="Step-0 check"):
+    with pytest.raises(SystemExit, match="First trained step check"):
         _run_train(tmp_path / "strict", strict,
                    _args(tmp_path / "strict", "--eval_every", "0", "--strict_checks"),
                    [[_pair()], [_pair()]], [])
@@ -754,7 +811,7 @@ def test_step0_checks_run_on_the_first_step_that_trains(tmp_path):
     # Every pair of batch 0 has a non-finite reference value, so batch 0 is skipped.
     train = [[_pair(chosen=[77])], [_pair()]]
     client = _MockTrainingClient(losses=[1.5], bad_targets={77})
-    with pytest.raises(SystemExit, match="Step-0 check"):
+    with pytest.raises(SystemExit, match="First trained step check"):
         _run_train(tmp_path, client, _args(tmp_path, "--eval_every", "0", "--strict_checks"),
                    train, [])
     assert len(client.fb_calls) == 1  # the step that trained batch 1, then the stop
@@ -816,6 +873,188 @@ def test_a_cache_for_other_pairs_is_not_reused_by_a_new_run(tmp_path):
     assert [e for e in client.log if e[0] == "reference_forward"] == [("reference_forward", 1)]
     assert client.ref_calls[0][0][0]["lossFnInputs"]["target_tokens"]["data"][-1] == 25
 
+
+# === Request groups ===================================================
+
+
+def test_estimate_of_a_reference_datum_equals_its_training_datum():
+    # The SDK's estimate is 10 bytes per token or value; the reference datum lacks only ref_log_prob.
+    chosen, rejected = _sides()
+    reference_datum = dpo.pack_pair(chosen, rejected)
+    training_datum = dpo.pack_pair(chosen, rejected, [0, 0, -0.11, -0.12], [0, 0, -0.21, -0.22, -0.23])
+    sdk_rule = 10 * (9 + sum(len(v["data"]) for v in training_datum["lossFnInputs"].values()))
+    assert dpo_train._estimated_bytes(training_datum, with_reference=True) == sdk_rule == 370
+    assert dpo_train._estimated_bytes(reference_datum, with_reference=True) == sdk_rule
+    assert dpo_train._estimated_bytes(reference_datum, with_reference=False) == 280
+
+
+def test_every_call_of_a_batch_uses_the_same_request_groups(tmp_path, monkeypatch):
+    # Estimates with ref_log_prob: 370, 330 and 290 bytes, so an 800-byte limit groups them
+    # [0, 1], [2]. Without it (a reference-free run): 280, 250 and 220, one group.
+    monkeypatch.setattr(dpo_train, "MAX_REQUEST_ESTIMATED_BYTES", 800)
+    batch = [_pair(), _pair(chosen=[13]), _pair(rejected=[24])]
+    assert dpo_train.request_groups(batch, with_reference=True) == [[0, 1], [2]]
+    assert dpo_train.request_groups(batch, with_reference=False) == [[0, 1, 2]]
+
+    client = _MockTrainingClient(losses=[LN2, LN2, 0.6, 0.3])
+    records = _run_train(tmp_path, client, _args(tmp_path, "--max_steps", "1"), [batch],
+                         [batch])
+    target = lambda d: d["lossFnInputs"]["target_tokens"]["data"]
+    ref_groups = [[target(d) for d in datums] for datums, _, _ in client.ref_calls]
+    fb_groups = [[target(d) for d in datums] for datums, _, _ in client.fb_calls]
+    eval_groups = [[target(d) for d in datums] for datums, _, _ in client.fwd_calls]
+    # Reference pass: train batch, then eval batch. Then the baseline eval, then training.
+    assert ref_groups == fb_groups + fb_groups
+    assert eval_groups == fb_groups
+    assert [len(g) for g in fb_groups] == [2, 1]
+    # Both forward_backward calls are submitted before optim_step, then all are awaited.
+    kinds = [e[0] for e in client.log]
+    first = kinds.index("forward_backward")
+    assert kinds[first:first + 6] == ["forward_backward", "forward_backward", "optim_step",
+                                      "await", "await", "await"]
+    step = records[-1]
+    assert step["data/num_requests"] == 2 and step["data/num_pairs"] == 3
+    assert step["dpo/num_pairs"] == 3.0
+    assert step["dpo/loss"] == pytest.approx((0.6 * 2 + 0.3 * 1) / 3)
+
+
+def test_combine_request_metrics_weights_by_pairs():
+    parts = [({"dpo/loss": 0.6, "dpo/num_pairs": 2.0, "mfu": 0.2, "global_token_num": 100.0,
+               "actor/grad_norm": 9.0}, 2),
+             ({"dpo/loss": 0.3, "dpo/num_pairs": 1.0, "mfu": 0.5, "global_token_num": 40.0,
+               "actor/grad_norm": 1.0}, 1)]
+    dpo_part, others = dpo.combine_request_metrics(parts)
+    assert dpo_part["dpo/loss"] == pytest.approx(0.5) and dpo_part["dpo/num_pairs"] == 3.0
+    assert others["mfu"] == pytest.approx(0.3)
+    assert others["global_token_num"] == 140.0
+    assert others["actor/grad_norm"] == 1.0
+    # One request is returned as the service reported it.
+    one = dpo.combine_request_metrics(parts[:1])
+    assert one == ({"dpo/loss": 0.6, "dpo/num_pairs": 2.0},
+                   {"mfu": 0.2, "global_token_num": 100.0, "actor/grad_norm": 9.0})
+
+
+def test_a_request_group_holds_at_most_max_request_pairs(monkeypatch):
+    monkeypatch.setattr(dpo_train, "MAX_REQUEST_PAIRS", 2)
+    batch = [_pair(), _pair(chosen=[13]), _pair(rejected=[24]), _pair(chosen=[16]), _pair()]
+    assert dpo_train.request_groups(batch, with_reference=True) == [[0, 1], [2, 3], [4]]
+
+
+class _SecondForwardWithoutLossClient(_MockTrainingClient):
+    """A service whose second plain forward returns no dpo/loss."""
+
+    async def forward_async(self, datums, loss_fn=None, loss_fn_config=None):
+        op = await super().forward_async(datums, loss_fn=loss_fn, loss_fn_config=loss_fn_config)
+        if loss_fn_config != REFERENCE_CONFIG and len(self.fwd_calls) == 2:
+            op._result = _Result({"mfu": 0.1})
+        return op
+
+
+def test_forward_metrics_are_empty_when_one_request_returns_no_loss():
+    # A loss over only the requests that returned one would describe part of the batch.
+    datums = _packed_batch()
+    client = _SecondForwardWithoutLossClient()
+    metrics = asyncio.run(dpo_train._forward_metrics(
+        client, [datums[:1], datums[1:]], loss_cfg=CONFIG, sdk=_FakeSdk(), watchdog=NullWatchdog(),
+        what="eval forward"))
+    assert len(client.fwd_calls) == 2 and metrics == {}
+
+
+def test_reference_cache_key_changes_with_the_request_limits(monkeypatch):
+    # The limits decide the request groups, so a cache scored under other limits isn't reused.
+    batches = [[_pair(), _pair(chosen=[13])]]
+    key = dpo_train.reference_cache_key(batches, _identity())
+    monkeypatch.setattr(dpo_train, "MAX_REQUEST_ESTIMATED_BYTES", 4_000_000)
+    assert dpo_train.reference_cache_key(batches, _identity()) != key
+
+
+# === Baseline and resume edge cases ===================================
+
+
+class _NoEvalMetricsClient(_MockTrainingClient):
+    """A service whose plain forward returns no dpo/* metrics."""
+
+    async def forward_async(self, datums, loss_fn=None, loss_fn_config=None):
+        if loss_fn_config == REFERENCE_CONFIG:
+            return await super().forward_async(datums, loss_fn=loss_fn, loss_fn_config=loss_fn_config)
+        self.log.append(("forward", loss_fn))
+        self.fwd_calls.append((datums, loss_fn, loss_fn_config))
+        return _Op(self.log, "forward", _Result({"mfu": 0.1}))
+
+
+def test_a_baseline_without_eval_loss_fails_the_check(tmp_path):
+    client = _NoEvalMetricsClient()
+    with pytest.raises(SystemExit, match="Baseline check: no dpo/eval_loss"):
+        _run_train(tmp_path, client, _args(tmp_path, "--strict_checks"), TRAIN, EVALS)
+    assert client.fb_calls == []
+
+    warn = _NoEvalMetricsClient()
+    records = _run_train(tmp_path / "warn", warn, _args(tmp_path / "warn"), TRAIN, EVALS)
+    assert records[0]["phase"] == "pre_training_baseline"
+    assert len(warn.fb_calls) == 2
+
+
+def _record(**kw):
+    defaults = {"step": 0, "name": "x", "state_path": "arn:state/x", "final": None}
+    return types.SimpleNamespace(**{**defaults, **kw})
+
+
+def test_resume_of_a_finished_run_trains_and_saves_nothing(tmp_path):
+    _run_train(tmp_path, _MockTrainingClient(), _args(tmp_path), TRAIN, EVALS)
+
+    resumed = _MockTrainingClient()
+    _run_train(tmp_path, resumed, _args(tmp_path), TRAIN,
+               lambda tokenizer: pytest.fail("a finished run loaded the eval split"),
+               resume_record=_checkpoint(1, final=True))
+    assert resumed.ref_calls == [] and resumed.fb_calls == [] and resumed.fwd_calls == []
+    assert [e[0] for e in resumed.log] == ["delete_session"]  # no second final checkpoint
+
+
+def test_resume_of_a_finished_run_with_more_epochs_continues(tmp_path):
+    _run_train(tmp_path, _MockTrainingClient(), _args(tmp_path), TRAIN, EVALS)
+
+    resumed = _MockTrainingClient()
+    records = _run_train(tmp_path, resumed, _args(tmp_path, "--num_epochs", "2"), TRAIN, EVALS,
+                         resume_record=_checkpoint(1, final=True))
+    assert resumed.ref_calls == []
+    assert [r["step"] for r in records if "phase" not in r][-2:] == [2, 3]
+    assert len(resumed.fb_calls) == 2
+
+
+def test_resume_without_a_cache_is_refused_before_a_session_opens(monkeypatch, tmp_path):
+    _fake_sdk_module(monkeypatch, with_dpo=True)
+    opened = []
+    monkeypatch.setattr(dpo_train, "open_session", lambda **kw: opened.append(kw))
+    monkeypatch.setattr(dpo_train.checkpoint_utils, "get_last_checkpoint",
+                        lambda folder: _record(step=99, name="000099"))
+    with pytest.raises(SystemExit, match="is missing"):
+        asyncio.run(dpo_train.run_async(_args(tmp_path, "--resume")))
+    assert opened == []
+
+
+UNVERSIONED = "arn:aws:sagemaker:us-west-2:aws:hub-content/SageMakerPublicHub/Model/huggingface-vlm-qwen3-6-27b"
+
+
+def test_pins_model_version():
+    assert dpo_train._pins_model_version(UNVERSIONED + "/1.23.0")
+    assert not dpo_train._pins_model_version(UNVERSIONED)
+
+
+def test_a_new_run_with_an_unversioned_model_scores_the_reference_again(tmp_path):
+    _run_train(tmp_path, _MockTrainingClient(), _args(tmp_path, "--base_model_arn", UNVERSIONED),
+               TRAIN, EVALS)
+    again = _MockTrainingClient()
+    _run_train(tmp_path, again, _args(tmp_path, "--base_model_arn", UNVERSIONED), TRAIN, EVALS)
+    assert len(again.ref_calls) == 3
+
+
+def test_baseline_check_is_skipped_when_ln2_isnt_expected(tmp_path):
+    for extra in (("--sft_weight", "0.1"), ("--reference_free",)):
+        folder = tmp_path / extra[0].strip("-")
+        client = _MockTrainingClient(losses=[1.5])
+        records = _run_train(folder, client, _args(folder, *extra, "--strict_checks"), TRAIN, EVALS)
+        assert records[0]["phase"] == "pre_training_baseline"
+        assert "check/initial_eval_loss_gap_from_ln2" not in records[0]
 
 # === SDK feature detection ============================================
 
@@ -959,6 +1198,54 @@ def test_the_preset_pins_the_dataset_revision():
     assert args.dataset_path == "HuggingFaceH4/ultrafeedback_binarized"
     assert args.dataset_revision == "3949bf5f8c17c394422ccfab0c31ea9c20bdeb85"
 
+
+def test_dataset_revision_reaches_load_pair_rows_from_the_run(tmp_path, monkeypatch):
+    from training_sessions_cookbook.service.runlog import RunLog
+
+    seen = []
+
+    def fake_load(path, split, **kw):
+        seen.append((split, kw.get("revision")))
+        return [{"prompt": "Q", "chosen": "a", "rejected": "b"}]
+
+    monkeypatch.setattr(dpo_data, "load_pair_rows", fake_load)
+    args = _args(tmp_path, "--dataset_revision", "abc123", "--max_steps", "1")
+    client = _MockTrainingClient()
+    with RunLog.open("test", config={}, output_dir=str(tmp_path)) as runlog:
+        asyncio.run(dpo_train._train(args, runlog, _MockSvc(client.log), client,
+                                     tokenizer=_ChatTokenizer(), sdk=_FakeSdk()))
+    assert seen == [("train", "abc123"), ("eval", "abc123")]
+
+
+def test_dataset_revision_is_ignored_for_a_local_path(tmp_path, monkeypatch, caplog):
+    path = tmp_path / "pairs.jsonl"
+    path.write_text(json.dumps({"prompt": "Q", "chosen": "a", "rejected": "b"}) + "\n")
+    with caplog.at_level("WARNING"):
+        rows = dpo_data.load_pair_rows(str(path), "all", revision="abc123")
+    assert len(rows) == 1 and "ignored for the local path" in caplog.text
+
+    # A local dataset folder is read by datasets.load_dataset, with no revision.
+    calls = []
+
+    class _DatasetDict(dict):
+        pass
+
+    def load_dataset(p, revision=None):
+        calls.append(revision)
+        return _DatasetDict(train=[{"prompt": "Q", "chosen": "a", "rejected": "b"}])
+
+    monkeypatch.setitem(sys.modules, "datasets",
+                        types.SimpleNamespace(load_dataset=load_dataset, DatasetDict=_DatasetDict))
+    monkeypatch.setattr(dpo_data, "_pick_hf_split", lambda ds, split, **kw: ds["train"])
+    dpo_data.load_pair_rows(str(tmp_path), "train", revision="abc123")
+    assert calls == [None]
+
+
+def test_a_dataset_with_no_train_split_needs_train_split():
+    ds = {"test_prefs": [], "train_prefs": []}
+    with pytest.raises(ValueError, match="no 'train' split; pass --train_split"):
+        dpo_data._pick_hf_split(ds, "train", train_split=None, eval_split=None, eval_size=None,
+                                eval_ratio=0.1)
 
 def test_load_pair_rows_carves_disjoint_jsonl_splits(tmp_path):
     rows = [{"prompt": f"q{i}", "chosen": "a", "rejected": "b"} for i in range(20)]

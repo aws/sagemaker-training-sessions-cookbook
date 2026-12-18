@@ -21,6 +21,7 @@ two :class:`~.dpo.Side` objects, and dropped when the service would refuse it
 from __future__ import annotations
 
 import logging
+import os
 import random
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -124,7 +125,11 @@ def render_pair(
 def _pick_hf_split(ds, split, *, train_split, eval_split, eval_size, eval_ratio):
     """The rows of ``split`` ("train" or "eval") from a HuggingFace ``DatasetDict``."""
     names = list(ds.keys())
-    pool = train_split or ("train" if "train" in ds else names[0])
+    if train_split is None and "train" not in ds:
+        # Taking the first split instead can train on a test split (a local copy of
+        # UltraFeedback lists test_prefs first).
+        raise ValueError(f"the dataset has no 'train' split; pass --train_split (available: {names})")
+    pool = train_split or "train"
     if pool not in ds:
         raise ValueError(f"split {pool!r} not in dataset; available: {names}")
     if eval_split and eval_split not in ds:
@@ -132,6 +137,8 @@ def _pick_hf_split(ds, split, *, train_split, eval_split, eval_size, eval_ratio)
     held_out = eval_split or next(
         (n for n in ("test", "validation", "eval") if n in ds and n != pool), None
     )
+    logger.info("Train split %r; eval split %s", pool,
+                repr(held_out) if held_out is not None else f"carved from {pool!r}")
     if held_out is not None:
         if split == "eval":
             rows = ds[held_out].shuffle(seed=0)
@@ -162,10 +169,15 @@ def load_pair_rows(
     ``eval_ratio``. A HuggingFace dataset uses ``train_split`` /
     ``eval_split`` (defaulting to :data:`KNOWN_SPLITS`, then to a ``test``,
     ``validation`` or ``eval`` split, then to carving the train split).
-    ``revision`` pins a HuggingFace dataset to a commit, so its rows (and the
-    reference cache keyed on their tokens) don't change under a hub update;
-    it is ignored for a local file.
+    ``revision`` pins a HuggingFace hub dataset to a commit, so its rows (and
+    the reference cache keyed on their tokens) don't change under a hub update.
+    A local path (a ``.jsonl`` file or a dataset folder) has no revision, so it
+    is ignored there, with a warning.
     """
+    local = os.path.exists(dataset_path)
+    if revision and local:
+        logger.warning("--dataset_revision %s is ignored for the local path %s", revision, dataset_path)
+        revision = None
     if dataset_path.endswith(".jsonl"):
         rows = list(read_jsonl(dataset_path))
         if split in ("train", "eval"):
@@ -188,7 +200,7 @@ def load_pair_rows(
     if max_rows is not None and split != "eval" and len(rows) > max_rows:
         rows = rows[:max_rows]
     logger.info("Loaded %d preference rows from %s (split=%s%s)", len(rows), dataset_path, split,
-                f", revision={revision}" if revision and not dataset_path.endswith(".jsonl") else "")
+                f", revision={revision}" if revision else "")
     return rows
 
 
