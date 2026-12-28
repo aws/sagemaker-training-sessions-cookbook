@@ -82,6 +82,21 @@ print(tc.save_state().result().model_package_arn)
 
 The recipes here are complete training loops built on those calls, covering batching, advantages, evaluation, checkpointing with resume, and metrics. They are written against the sagemaker-train SDK's async APIs for training and sampling.
 
+### Top-K log-probs
+
+`compute_logprobs` returns one log-prob per position, for the provided input prompts. To see the K most likely tokens at every position of a sequence (for distillation, divergence analysis, or data selection), send it as the prompt of a `sample` call:
+
+```python
+from sagemaker.train.training_session import SamplingParams
+
+out = sc.sample(tokens, sampling_params=SamplingParams(max_tokens=512, temperature=1.0),
+                include_prompt_logprobs=True, topk_prompt_logprobs=5).result()
+out.topk_prompt_logprobs   # per position: [TokenLogprob(token_id, logprob), ...], highest first
+```
+
+[`distill/topk.py`](training_sessions_cookbook/distill/topk.py) wraps this call and aligns the result with `compute_logprobs` (N rows, `None` at position 0); 
+[`tools/inspect_topk_logprobs.py`](tools/inspect_topk_logprobs.py) prints a scored example and checks the result. K can be 1 to 20, and `topk_prompt_logprobs` is ignored unless `include_prompt_logprobs=True`.
+
 ## Recipes
 | Recipe | Task | Reference result |
 |---|---|---|
@@ -158,13 +173,13 @@ training_sessions_cookbook/
 ├── recipes/      # runnable entry points: chat_sft, gsm8k_rl, code_rl,
 │                 #   preference_kto, recover_if
 ├── sft/          # supervised fine-tuning library loop
-├── distill/      # on-policy distillation over the RL loop
+├── distill/      # on-policy distillation over the RL loop; prompt top-K helpers
 ├── preference/   # preference alignment (KTO)
 ├── rl/           # RL library loop: rollouts, advantages, envs, backend
 ├── eval/         # offline checkpoint evaluation
 └── service/      # shared plumbing: session, checkpoints, run logging
 examples/         # shell launchers for every recipe
-tools/            # env setup, dataset download, plotting
+tools/            # env setup, dataset download, plotting, top-K inspection
 tests/            # unit tests (no AWS access needed)
 ```
 
