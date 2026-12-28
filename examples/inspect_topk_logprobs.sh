@@ -8,6 +8,9 @@
 #   bash examples/inspect_topk_logprobs.sh --text "What is 17 * 23?"
 #   bash examples/inspect_topk_logprobs.sh --output results/topk.json
 #
+#   # re-run a saved run (its config.json; flags and K/MODEL still override)
+#   CONFIG=results/inspect_topk_logprobs/config.json bash examples/inspect_topk_logprobs.sh
+#
 #   # a saved checkpoint instead of a base model
 #   CHECKPOINT_ARN=<model package arn> TOKENIZER=Qwen/Qwen3.5-9B \
 #       bash examples/inspect_topk_logprobs.sh
@@ -31,12 +34,17 @@ if [ -f .env ]; then
     source .env
 fi
 
-if [ -n "${CHECKPOINT_ARN:-}" ]; then
-    TARGET=(--model_package_arn "$CHECKPOINT_ARN" --tokenizer "${TOKENIZER:?set TOKENIZER with CHECKPOINT_ARN}")
+ARGS=(--region "${AWS_REGION:-us-west-2}" --role_arn "${ROLE_ARN:?set ROLE_ARN in .env}")
+if [ -n "${CONFIG:-}" ]; then
+    # The saved config supplies the model and settings; only explicit overrides are added.
+    ARGS+=(--config "$CONFIG")
+    [ -n "${MODEL:-}" ] && ARGS+=(--base_model "$MODEL")
+    [ -n "${K:-}" ] && ARGS+=(--k "$K")
+elif [ -n "${CHECKPOINT_ARN:-}" ]; then
+    ARGS+=(--model_package_arn "$CHECKPOINT_ARN" --tokenizer "${TOKENIZER:?set TOKENIZER with CHECKPOINT_ARN}"
+           --k "${K:-5}" --compare_compute_logprobs)
 else
-    TARGET=(--base_model "${MODEL:-Qwen/Qwen3.6-27B}")
+    ARGS+=(--base_model "${MODEL:-Qwen/Qwen3.6-27B}" --k "${K:-5}" --compare_compute_logprobs)
 fi
 
-python tools/inspect_topk_logprobs.py "${TARGET[@]}" \
-    --region "${AWS_REGION:-us-west-2}" --role_arn "${ROLE_ARN:?set ROLE_ARN in .env}" \
-    --k "${K:-5}" --compare_compute_logprobs "$@"
+python tools/inspect_topk_logprobs.py "${ARGS[@]}" "$@"

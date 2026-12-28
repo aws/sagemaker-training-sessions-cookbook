@@ -25,6 +25,12 @@ exits::
     # a saved checkpoint instead of the base model
     python tools/inspect_topk_logprobs.py --region us-west-2 --role_arn "$ROLE_ARN" \\
         --model_package_arn <arn> --tokenizer <HF tokenizer id> --k 5
+
+    # re-run a saved run (flags on the command line override the file)
+    python tools/inspect_topk_logprobs.py --config results/inspect_topk_logprobs/config.json --k 20
+
+``--output`` also writes the run's flags as ``config.json`` next to it, in the
+shape ``--config`` reads, without account values (``--role_arn``).
 """
 
 from __future__ import annotations
@@ -41,6 +47,7 @@ from training_sessions_cookbook.distill.topk import (
     prompt_topk_async,
     topk_mass,
 )
+from training_sessions_cookbook.service.config_file import apply_config_defaults, parse_known_config_path
 
 EXAMPLE = [
     {"role": "user", "content": "What is the capital of France? Answer in one word."},
@@ -107,9 +114,16 @@ async def fetch_topk_and_logprobs(args, tokens):
     return res, cl
 
 
-def main() -> None:
+# Flags never written to a saved config: account values, and where this run's files went.
+_NOT_SAVED = {"config", "role_arn", "output"}
+
+
+def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    src = p.add_mutually_exclusive_group(required=True)
+    p.add_argument("--config", default=None,
+                   help="JSON of flag values (e.g. a saved results/<run>/config.json); flags on the command line win")
+    # One of the two is required; checked after parsing so a --config can supply it.
+    src = p.add_mutually_exclusive_group()
     src.add_argument("--base_model", help="base model id (see ServiceClient().list_base_models())")
     src.add_argument("--model_package_arn", help="score a saved checkpoint instead of the base model")
     p.add_argument("--tokenizer", default=None, help="HF tokenizer id (default: --base_model)")
@@ -124,13 +138,35 @@ def main() -> None:
     p.add_argument("--messages", default=None, help="JSON list of chat messages to score")
     p.add_argument("--show", type=int, default=3, help="alternatives printed per position")
     p.add_argument("--compare_compute_logprobs", action="store_true")
-    p.add_argument("--output", default=None, help="write the aligned rows and summary as JSON")
-    args = p.parse_args()
+    p.add_argument("--output", default=None,
+                   help="write the aligned rows and summary as JSON, and this run's flags as config.json beside it")
+    return p
+
+
+def parse_args(argv=None) -> argparse.Namespace:
+    """Parse flags, seeding defaults from ``--config`` the same way the recipes do."""
+    p = build_parser()
+    config_path = parse_known_config_path(argv)
+    if config_path is not None:
+        apply_config_defaults(p, config_path)
+    args = p.parse_args(argv)
+    if bool(args.base_model) == bool(args.model_package_arn):
+        p.error("give exactly one of --base_model or --model_package_arn (on the command line or in --config)")
     check_k(args.k)
     if not args.role_arn:
         p.error("--role_arn (or $ROLE_ARN) is required")
     if args.model_package_arn and not args.tokenizer:
         p.error("--tokenizer is required with --model_package_arn")
+    return args
+
+
+def saved_config(args: argparse.Namespace) -> dict:
+    """This run's flags in the shape ``--config`` reads back (account values left out)."""
+    return {k: v for k, v in vars(args).items() if k not in _NOT_SAVED}
+
+
+def main(argv=None) -> None:
+    args = parse_args(argv)
 
     from transformers import AutoTokenizer
 
@@ -152,6 +188,10 @@ def main() -> None:
         with open(args.output, "w") as fh:
             json.dump({"tokens": tokens, "k": res.k, "logprobs": res.logprobs, "topk": res.topk,
                        "summary": summary}, fh)
+        config_out = os.path.join(os.path.dirname(os.path.abspath(args.output)), "config.json")
+        with open(config_out, "w") as fh:
+            json.dump(saved_config(args), fh, indent=2)
+        print(f"wrote {args.output} and {config_out} (re-run with --config {config_out})")
 
 
 if __name__ == "__main__":
