@@ -1,0 +1,10 @@
+{
+  "tool": "tools/inspect_topk_logprobs.py",
+  "base_model": "Qwen/Qwen3.6-27B",
+  "region": "us-west-2",
+  "k": 5,
+  "max_tokens": 512,
+  "temperature": 1.0,
+  "input": "built-in chat: 'What is the capital of France? Answer in one word.' -> 'Paris'",
+  "compare_compute_logprobs": true
+}

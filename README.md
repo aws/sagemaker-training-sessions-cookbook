@@ -95,7 +95,7 @@ out.topk_prompt_logprobs   # per position: [TokenLogprob(token_id, logprob), ...
 ```
 
 [`distill/topk.py`](training_sessions_cookbook/distill/topk.py) wraps this call and aligns the result with `compute_logprobs` (N rows, `None` at position 0); 
-[`tools/inspect_topk_logprobs.py`](tools/inspect_topk_logprobs.py) prints a scored example and checks the result. K can be 1 to 20, and `topk_prompt_logprobs` is ignored unless `include_prompt_logprobs=True`.
+[`tools/inspect_topk_logprobs.py`](tools/inspect_topk_logprobs.py) prints a scored example and checks the result. Example output for Qwen3.6-27B is in [`results/inspect_topk_logprobs/`](results/inspect_topk_logprobs/). K can be 1 to 20, and `topk_prompt_logprobs` is ignored unless `include_prompt_logprobs=True`.
 
 ## Recipes
 | Recipe | Task | Reference result |
