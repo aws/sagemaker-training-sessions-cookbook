@@ -1,0 +1,12 @@
+{
+  "base_model": "Qwen/Qwen3.6-27B",
+  "model_package_arn": null,
+  "tokenizer": null,
+  "region": "us-west-2",
+  "k": 5,
+  "max_tokens": 512,
+  "text": null,
+  "messages": null,
+  "show": 3,
+  "compare_compute_logprobs": true
+}
