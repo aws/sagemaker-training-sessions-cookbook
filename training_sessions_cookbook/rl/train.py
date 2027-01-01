@@ -425,6 +425,10 @@ def build_parser(
                           "DeepCoder shuffle before taking --max_prompts. "
                           "Disjoint windows let concurrent sessions avoid "
                           "prompt overlap (KV-cache isolation).")
+    dsg.add_argument("--data_start_index", type=int, default=0,
+                     help="Skip this many prompts of the training stream (across epochs) before "
+                          "the first batch; a resume passes start_step * batch_size so it does "
+                          "not re-train on the prompts it already used.")
     dsg.add_argument("--max_prompts", type=int, default=None)
     dsg.add_argument("--epochs", type=int, default=1)
     dsg.add_argument(

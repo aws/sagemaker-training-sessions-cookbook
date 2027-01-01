@@ -7,6 +7,7 @@ same way: `python -m training_sessions_cookbook.recipes.<name>.train`.
 |---|---|---|
 | [`chat_sft/`](chat_sft/) | Supervised fine-tuning on chat datasets | `sft/` |
 | [`recover_if/`](recover_if/) | Recover instruction following after domain SFT: OPD from the pre-fine-tune base on IF prompts, IFEval-scored | `sft/`, then `distill/` over `rl/` |
+| [`math_opd/`](math_opd/) | SFT on OpenThoughts-3, then OPD from Qwen3.6-27B (16K rollouts) on Skywork-OR1 prompts, AIME-scored; GRPO control included | `sft/`, then `distill/` (OPD) or `rl/` (GRPO) over the `math` env |
 | [`gsm8k_rl/`](gsm8k_rl/) | RL on grade-school math (GSM8K) | `rl/` |
 | [`code_rl/`](code_rl/) | RL on competitive programming, sandbox-graded | `rl/` |
 | [`preference_kto/`](preference_kto/) | KTO preference alignment from binary labels | `preference/` |

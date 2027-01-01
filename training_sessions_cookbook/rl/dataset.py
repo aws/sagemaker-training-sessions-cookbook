@@ -123,12 +123,19 @@ class _EpochIter:
         return item
 
 
-def make_epoch_iter(dataset: list[dict], epochs: int, drop_last: bool) -> _EpochIter:
+def make_epoch_iter(dataset: list[dict], epochs: int, drop_last: bool,
+                    start_index: int = 0) -> _EpochIter:
     """Construct the persistent iteration state passed into `next_batch`.
 
     The returned object preserves cursor position across `next_batch` calls so batches are sequential and round-robin across epochs.
+    ``start_index`` skips that many prompts of the (epoch-repeated) stream first, so a run resumed
+    from a checkpoint continues with the prompts after the ones it already trained on instead of
+    restarting at row 0 (``--data_start_index``).
     """
-    return _EpochIter(dataset, epochs, drop_last)
+    it = _EpochIter(dataset, epochs, drop_last)
+    if start_index and dataset:
+        it._epoch, it._idx = divmod(int(start_index), len(dataset))
+    return it
 
 
 def next_batch(dataset: list[dict], n: int, epoch_iter: _EpochIter) -> list[dict]:

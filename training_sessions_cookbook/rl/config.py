@@ -83,6 +83,9 @@ DEFAULTS: dict[str, Any] = {
     "stale_policy": "drop",
     "stop": None,
     "task_offset": 0,
+    #: Prompts of the training stream to skip before the first batch. A resumed run passes
+    #: (absolute start step x batch_size) so it continues past the prompts it already used.
+    "data_start_index": 0,
     #: Reward that replaces the grade of a response the sampler cut at --max_tokens. None = off,
     #: which grades a truncated response on whatever text came back. Honoured by math and ifeval.
     "truncation_reward": None,

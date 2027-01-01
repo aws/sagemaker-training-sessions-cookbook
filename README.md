@@ -90,6 +90,7 @@ The recipes here are complete training loops built on those calls, covering batc
 | [`code_rl`](training_sessions_cookbook/recipes/code_rl/) | RL on competitive programming, graded by sandboxed execution | reward 0.46 → 0.60 in 50 steps |
 | [`preference_kto`](training_sessions_cookbook/recipes/preference_kto/) | Preference alignment from binary desirable/undesirable feedback (KTO) | kto-mix-14k eval accuracy 0.47 → 0.69 in 300 steps |
 | [`recover_if`](training_sessions_cookbook/recipes/recover_if/) | Recover instruction following after domain SFT: on-policy distillation from the pre-fine-tune model, with a GRPO control | IFEval 0.77 → 0.91 (OPD) / 0.75 → 0.92 (GRPO) in 15,360 rollouts; Qwen3.5-9B before SFT 0.91 |
+| [`math_opd`](training_sessions_cookbook/recipes/math_opd/) | Math reasoning: SFT on OpenThoughts-3, then on-policy distillation from Qwen3.6-27B with 16K student rollouts | AIME 24/25/26 at a 32K budget: 0.56 → 0.70 after SFT → 0.77 after OPD (avg@64) |
 
 Each recipe README has the exact commands, hyperparameters, and expected metrics. Shell launchers for all of them live in [`examples/`](examples/).
 
@@ -156,7 +157,7 @@ with RunLog.open(run_name, config=vars(args), output_dir=args.log_path) as runlo
 ```
 training_sessions_cookbook/
 ├── recipes/      # runnable entry points: chat_sft, gsm8k_rl, code_rl,
-│                 #   preference_kto, recover_if
+│                 #   preference_kto, recover_if, math_opd
 ├── sft/          # supervised fine-tuning library loop
 ├── distill/      # on-policy distillation over the RL loop
 ├── preference/   # preference alignment (KTO)

@@ -149,7 +149,7 @@ def eval_only(args) -> bool:
     needed the benchmark.  Three builders did exactly that, and each failed
     differently on the retention suite (2026-12-10):
 
-      * ``math`` -> ``FileNotFoundError: .../math/dapo_math_17k.jsonl not found``
+      * ``math`` -> ``FileNotFoundError: .../math/skywork_or1_math.jsonl not found``
       * ``mcq``  -> ``ValueError: --env_type mcq needs --mcq_train_path``
       * ``sciknoweval`` -> would read the train split for the same non-reason
 
@@ -263,3 +263,65 @@ register_env("ifeval", _ifeval_factory_builder, _ifeval_cli_args,
              val_dataset_builder=_ifeval_val_dataset,
              val_score=_ifeval_val_score)
 register_env("code_rl", _code_rl_factory_builder, _code_rl_cli_args)
+
+
+# Competition math (rl/envs/competition_math.py): Skywork-OR1 train,
+# AIME 2024-2026 validation, read from local files (tools/download_math_data.py).
+def _math_factory_builder(args):
+    from .competition_math import MathEnv, train_rows_from_args
+
+    # Like sciknoweval: replace the shared dataset (the builtin GSM8K subset
+    # when --dataset_path is unset) with the math training rows; a
+    # --dataset_path file (e.g. a pass-rate-filtered subset) is normalised.
+    set_shared_dataset(args, train_rows_from_args(args, shared_dataset(args)))
+    dataset = shared_dataset(args)
+    from ..config import cfg
+
+    return lambda: MathEnv(dataset=dataset, grader=args.math_grader,
+                           format_penalty=args.math_format_penalty,
+                           truncation_reward=cfg(args, "truncation_reward"))
+
+
+def _math_val_dataset(args):
+    from .competition_math import val_rows_from_args
+
+    return val_rows_from_args(args)
+
+
+def _math_val_score(row, response_text, args):
+    from .competition_math import math_val_score
+
+    return math_val_score(row, response_text, args)
+
+
+def _math_cli_args(parser) -> None:
+    g = parser.add_argument_group("math")
+    g.add_argument("--math_data_dir", default=None,
+                   help="Directory of the normalised math files written by "
+                        "tools/download_math_data.py (default: $MATH_DATA_DIR, else "
+                        "~/.cache/math_data).")
+    g.add_argument("--math_train_set", choices=["skywork"], default="skywork",
+                   help="Training problems when --dataset_path is unset: 'skywork' = "
+                        "Skywork-OR1-RL-Data math (LaTeX answers, STILL-3 rows dropped), "
+                        "deduplicated.")
+    g.add_argument("--math_val", default="aime24,aime25,aime26",
+                   help="Comma-separated validation sets when --val_dataset_path is "
+                        "unset (aime24, aime25, aime26; pooled, with per-set "
+                        "val/accuracy/<set>), or 'none'. AIME 2026 I-1 is excluded.")
+    g.add_argument("--math_grader", choices=["auto", "builtin", "math_verify"],
+                   default="auto",
+                   help="Answer check (rl/envs/math_grader.py). 'auto': exact numeric "
+                        "comparison for numeric gold answers (AIME), math_verify "
+                        "for LaTeX answers when it is installed; 'builtin': never "
+                        "math_verify; 'math_verify': always (must be installed).")
+    g.add_argument("--math_format_penalty", type=float, default=0.0,
+                   help="Reward for a response with no extractable final answer is "
+                        "-penalty (default 0: same as a wrong answer).")
+    # --truncation_reward lives in train.py's shared "rollout" group: more than one env honours it
+    # now (math and ifeval), and a second definition here would be a duplicate-option error for
+    # any entry point that selects both.
+
+
+register_env("math", _math_factory_builder, _math_cli_args,
+             val_dataset_builder=_math_val_dataset,
+             val_score=_math_val_score)
