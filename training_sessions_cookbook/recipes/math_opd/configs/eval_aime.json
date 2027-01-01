@@ -1,0 +1,8 @@
+{
+  "math_val": "aime24,aime25,aime26",
+  "max_tokens": 32768,
+  "samples": 16,
+  "val_temperature": 1.0,
+  "val_top_p": 0.95,
+  "top_k": 20
+}

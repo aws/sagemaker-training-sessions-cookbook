@@ -474,7 +474,8 @@ async def run_training(
             )
 
     # Persistent dataset cursor. `next_batch` reads/advances state on this object so batches are sequential and round-robin across `--epochs`.
-    epoch_iter = make_epoch_iter(dataset, args.epochs, args.drop_last)
+    epoch_iter = make_epoch_iter(dataset, args.epochs, args.drop_last,
+                                 start_index=cfg(args, "data_start_index"))
 
     sampling_client = None
 
@@ -837,7 +838,8 @@ async def run_training_async(
                 env_factory=env_factory,
             )
 
-    epoch_iter = make_epoch_iter(dataset, args.epochs, args.drop_last)
+    epoch_iter = make_epoch_iter(dataset, args.epochs, args.drop_last,
+                                 start_index=cfg(args, "data_start_index"))
 
     state = _AsyncLoopState()
     num_workers = cfg(args, "num_rollout_workers")

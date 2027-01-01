@@ -1,0 +1,7 @@
+{
+  "max_tokens": 32768,
+  "samples": 4,
+  "val_temperature": 1.0,
+  "val_top_p": 0.95,
+  "top_k": 20
+}
